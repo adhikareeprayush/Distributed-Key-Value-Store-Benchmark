@@ -1,0 +1,13 @@
+name: e1_throughput_latency
+description: >
+  RQ1/RQ6. Throughput–latency curves: closed-loop clients 1→64 per mode and
+  workload, on a LAN (0 ms) and with 10 ms one-way inter-replica delay.
+repetitions: 5
+defaults:
+  warmup: 3s
+  duration: 15s
+factors:
+  mode: [eventual, causal, strong]
+  workload: [bench/workloads/workload_a.yaml, bench/workloads/workload_b.yaml, bench/workloads/workload_f.yaml]
+  threads: [1, 4, 16, 64]
+  delay: [0ms, 10ms]

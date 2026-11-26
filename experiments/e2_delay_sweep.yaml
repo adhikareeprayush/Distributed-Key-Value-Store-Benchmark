@@ -1,0 +1,13 @@
+name: e2_delay_sweep
+description: >
+  RQ1/H1. Latency and throughput as the one-way inter-replica delay grows.
+  Expected: eventual/causal flat; strong writes ≈ 4d (2 RTT), reads ≈ 2d (1 RTT).
+repetitions: 5
+defaults:
+  threads: 32
+  warmup: 3s
+  duration: 15s
+factors:
+  mode: [eventual, causal, strong]
+  delay: [0ms, 1ms, 5ms, 10ms, 25ms, 50ms]
+  workload: [bench/workloads/workload_a.yaml, bench/workloads/workload_c.yaml]

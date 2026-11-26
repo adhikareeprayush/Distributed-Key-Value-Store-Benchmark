@@ -1,0 +1,9 @@
+# YCSB Workload C: read only (100% read), scrambled zipfian keys.
+# (YCSB's "read latest" distribution belongs to Workload D, not C.)
+name: workload_c
+record_count: 1000
+read_proportion: 1.0
+update_proportion: 0.0
+field_length: 100
+request_distribution: zipfian
+zipfian_constant: 0.99

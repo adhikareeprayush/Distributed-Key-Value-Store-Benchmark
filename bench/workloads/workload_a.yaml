@@ -1,0 +1,8 @@
+# YCSB Workload A: update heavy (50% read, 50% update), scrambled zipfian keys.
+name: workload_a
+record_count: 1000
+read_proportion: 0.5
+update_proportion: 0.5
+field_length: 100
+request_distribution: zipfian
+zipfian_constant: 0.99

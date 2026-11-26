@@ -1,0 +1,35 @@
+# Three-replica cluster for demos and manual testing (experiments use bin/runner,
+# which pins processes to cores; see docs/RESEARCH_PLAN.md §5.2).
+#
+#   MODE=causal DELAY=5ms docker compose up --build -d
+#   bin/bench -mode=causal -verify
+#   bin/checker -admins=localhost:60051,localhost:60052,localhost:60053
+#
+# DELAY is the emulated one-way latency between replicas (user-space netem).
+x-node: &node
+  build: .
+  networks: [kvnet]
+
+services:
+  node1:
+    <<: *node
+    container_name: kv-node1
+    ports: ["50051:50051", "60051:60051"]
+    command: [--id=1, --mode=${MODE:-eventual}, "--cluster=1=node1:50051,2=node2:50052,3=node3:50053",
+              --admin=0.0.0.0:60051, --delay=${DELAY:-0}, --netem]
+  node2:
+    <<: *node
+    container_name: kv-node2
+    ports: ["50052:50052", "60052:60052"]
+    command: [--id=2, --mode=${MODE:-eventual}, "--cluster=1=node1:50051,2=node2:50052,3=node3:50053",
+              --admin=0.0.0.0:60052, --delay=${DELAY:-0}, --netem]
+  node3:
+    <<: *node
+    container_name: kv-node3
+    ports: ["50053:50053", "60053:60053"]
+    command: [--id=3, --mode=${MODE:-eventual}, "--cluster=1=node1:50051,2=node2:50052,3=node3:50053",
+              --admin=0.0.0.0:60053, --delay=${DELAY:-0}, --netem]
+
+networks:
+  kvnet:
+    driver: bridge

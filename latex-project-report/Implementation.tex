@@ -1,0 +1,262 @@
+\chapter{IMPLEMENTATION}
+\label{ch:impl}
+
+\sys{} is written in Go and consists of about 5{,}000 lines of non-test code and 1{,}300 lines of tests,
+plus about 1{,}000 lines of Python for the analysis. This chapter describes how the design of
+Chapter~\ref{ch:method} is realised, how it is tested, and what the audit of the mid-term prototype found.
+
+\section{Codebase Organisation}
+
+The code is organised into small packages with one responsibility each (Table~\ref{tab:packages}). The
+\pkg{internal/} packages are the system; \pkg{cmd/} contains the five executable programs.
+
+\begin{table}[!htbp]
+\centering
+\footnotesize
+\caption{Packages of the implementation (non-blank lines of code)}
+\label{tab:packages}
+\begin{tabular}{@{}L{3.7cm}L{7.5cm}rr@{}}
+\toprule
+Package & Responsibility & Code & Tests \\
+\midrule
+\pkg{internal/hlc} & hybrid logical clock; versions with replica tie-breaker & 139 & 157 \\
+\pkg{internal/store} & sharded in-memory store with last-writer-wins & 104 & 122 \\
+\pkg{internal/replication} & eventual, causal and ABD protocols; reliable FIFO outboxes & 499 & -- \\
+\pkg{internal/buffer} & causal delivery buffer and applied version vector & 198 & 147 \\
+\pkg{internal/server} & replica wiring, gRPC services, administrative HTTP endpoint & 367 & -- \\
+\pkg{internal/netem} & user-space link emulation: delay, jitter, partitions & 246 & 108 \\
+\pkg{internal/client} & client library: sessions, replica affinity, causal context & 153 & -- \\
+\pkg{internal/history} & recording and storing operation histories & 141 & -- \\
+\pkg{internal/verify} & linearizability, causal, session and staleness checkers & 596 & 205 \\
+\pkg{internal/metrics} & log-linear histograms and per-replica counters & 320 & 78 \\
+\pkg{internal/cluster} & in-process clusters for integration tests & 131 & 265 \\
+\pkg{internal/runner} & experiment runner: specifications, process clusters, results & 1{,}086 & 65 \\
+\pkg{bench} & YCSB generators, workloads and the closed-loop driver & 515 & 142 \\
+\pkg{cmd/*} & programs: \texttt{node}, \texttt{runner}, \texttt{bench}, \texttt{verify}, \texttt{checker} & 467 & -- \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+Packages without their own test file are exercised by the integration tests in
+\pkg{internal/cluster} and \pkg{internal/verify}, which start real clusters.
+
+\section{Clock, Versions and Store}
+
+The clock implements Algorithm~2.1 exactly. Listing~\ref{lst:hlc} shows the receive rule, including
+the case that takes the larger of the two counters when the local, message and physical components
+coincide. Every timestamp carries the identifier of the replica that created it, and comparisons order
+by $(l, c, \textit{replica})$, giving the strict total order that last-writer-wins needs.
+
+\begin{lstlisting}[caption={HLC receive rule (from \texttt{hlc.go}; input and overflow checks omitted)},label={lst:hlc}]
+func (c *Clock) Receive(msg Timestamp) (Timestamp, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	pt := c.now()
+	lOld := c.l
+	lNew := max(lOld, msg.WallTime, pt)
+	var next int32
+	switch {
+	case lNew == lOld && lNew == msg.WallTime:
+		next = max(c.c, msg.Logical) // the case the mid-term code got wrong
+	case lNew == lOld:
+		next = c.c
+	case lNew == msg.WallTime:
+		next = msg.Logical
+	default:
+		c.l, c.c = lNew, 0
+		return Timestamp{WallTime: c.l, Logical: c.c, Node: c.node}, nil
+	}
+	c.l, c.c = lNew, next+1
+	return Timestamp{WallTime: c.l, Logical: c.c, Node: c.node}, nil
+}
+\end{lstlisting}
+
+The store divides keys among 64 shards, each protected by its own reader--writer lock, so that lock
+contention does not limit throughput differently in different modes. Every write---local or
+replicated---goes through one function, \texttt{Apply}, which keeps the value only if its version is
+newer than the stored one. Deletions store a versioned tombstone, so an older write arriving late
+cannot bring a deleted key back.
+
+\section{Replication}
+
+\textbf{Eventual mode} applies a client write locally, replies, and appends the update to the outbox of
+every peer. Each outbox numbers updates consecutively, sends them in batches of up to 256 over one gRPC
+stream, and keeps them until the peer acknowledges them; on a broken stream it reconnects and
+retransmits from the last acknowledged update, and the receiver discards duplicates. Timestamp
+generation and enqueueing happen under one lock, so each link carries an origin's updates in timestamp
+order---a property the causal mode depends on.
+
+\textbf{Causal mode} uses the same outboxes, and attaches the client's context as the update's dependency
+vector. Before serving a client, the replica waits until its applied version vector covers the client's
+context. Listing~\ref{lst:buffer} shows how a remote update is delivered: it is applied immediately if
+no earlier update from the same origin is waiting and its dependencies on \emph{other} origins are
+satisfied; otherwise it joins the origin's queue. After every application the buffer re-examines the
+head of each queue until no more progress is possible.
+
+\begin{lstlisting}[caption={Causal delivery (from \texttt{buffer.go})},label={lst:buffer}]
+func (b *Buffer) Deliver(origin uint32, u Update) bool {
+	now := time.Now()
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if len(b.queues[origin]) == 0 && b.readyLocked(origin, u.Deps) {
+		b.applyLocked(origin, u, now, false)
+		b.drainLocked() // apply queue heads that became ready
+		return true
+	}
+	b.queues[origin] = append(b.queues[origin], pending{u: u, arrived: now})
+	b.held++
+	return false
+}
+
+// readyLocked: every dependency on another origin is already applied here.
+func (b *Buffer) readyLocked(origin uint32, deps []hlc.Timestamp) bool {
+	for _, d := range deps {
+		if d.Node == origin {
+			continue // implied by FIFO delivery from that origin
+		}
+		if b.vv[d.Node].Before(d) {
+			return false
+		}
+	}
+	return true
+}
+\end{lstlisting}
+
+\textbf{Strong mode} implements the multi-writer ABD register (Listing~\ref{lst:abd}). The coordinating
+replica counts as one member of every quorum, sends each phase to all peers in parallel and continues
+as soon as a majority has replied. Calls to slower peers are not cancelled after a write's store phase,
+so minority replicas still receive the value.
+
+\begin{lstlisting}[caption={ABD write and read (from \texttt{replication.go}; simplified, some error handling omitted)},label={lst:abd}]
+func (s *Strong) Write(ctx context.Context, key string, data []byte, ...) (hlc.Timestamp, error) {
+	cur, _, err := s.query(ctx, key)          // phase 1: highest version at a majority
+	if err != nil { return hlc.Timestamp{}, err }
+	s.env.Clock.Observe(cur.Version)          // new version must exceed it
+	ts, _ := s.env.Clock.Send()
+	err = s.store(ctx, key, store.Value{Data: data, Version: ts}) // phase 2
+	return ts, err
+}
+
+func (s *Strong) Read(ctx context.Context, key string, ...) (store.Value, bool, error) {
+	best, agree, err := s.query(ctx, key)     // newest version at a majority
+	if err != nil { return store.Value{}, false, err }
+	if !agree {                               // a quorum member is behind:
+		if err := s.store(ctx, key, best); err != nil { // write back first
+			return store.Value{}, false, err
+		}
+	}
+	return best, true, nil
+}
+\end{lstlisting}
+
+\section{Client Library}
+
+The client library opens one connection per replica and creates \emph{sessions}, each representing one
+client. A session sends each request to its home replica (sticky) or to a random replica (random
+affinity). In causal mode the session keeps its causal context as a map from replica identifier to the
+newest version observed from that replica, updates it after every reply, and sends it with every
+request; in the other modes the context is empty. Application code is therefore identical in all modes.
+
+\section{Network Emulator}
+
+The emulator wraps the network connection used by gRPC between two replicas. A write on the connection
+copies the bytes, computes a delivery time (now plus the delay, plus jitter, but never earlier than the
+previous chunk) and hands the chunk to a goroutine that sends it at that time; incoming bytes are delayed
+the same way before they are returned to gRPC. Blocking a link makes both goroutines hold their chunks
+until it is unblocked, so a partition loses no data but delivers nothing, which is how a TCP connection
+behaves while its path is cut.
+
+\section{Benchmark Driver and Workload Generators}
+
+The driver runs one goroutine per client session. Each picks an operation from the workload mix and a
+key from the request distribution, issues the request with a deadline, and records its latency in a
+per-thread histogram; operations completing during the warm-up are excluded from the statistics but kept
+in the history. The Zipfian and scrambled Zipfian generators reproduce YCSB's generators, based on Gray
+et al.~\cite{gray1994quickly}, including YCSB's precomputed normalisation constant for $\theta = 0.99$;
+unit tests check them against Zipf's law and against that constant.
+
+\section{Consistency Checkers}
+
+The checkers read a history and produce a report. The causal checker sorts each session's operations,
+links every read to the write whose value it returned, orders all operations topologically along session
+order and read-from edges (a cycle is reported as a violation), and computes for each operation a vector
+clock with one entry per session. With these vectors, ``$w$ is in the causal past of $r$'' is a single
+comparison, so the bad patterns of Section~\ref{sec:theory-verify} can be found with a binary search per
+read and session. The linearizability check calls Porcupine~\cite{athalye2017porcupine} once per key in
+parallel. The staleness check sorts each key's writes by completion time and compares each read's
+version with the newest version completed before the read began.
+
+\section{Experiment Runner and Analysis Pipeline}
+
+An experiment is a specification file listing default parameters and factors with their levels; the
+runner expands it into all combinations times the number of repetitions, shuffles the order, and for each
+run: starts the replica processes pinned to their cores with the run's link delays; loads the records;
+waits until all replicas hold identical data; resets the replicas' metrics; schedules any partition; runs
+the workload; collects metrics; measures convergence time; stops the cluster; checks the history; and
+writes a summary. A machine description (processor, kernel, Go version, governor, code version) is saved
+with every experiment. Finished runs are skipped when a campaign is restarted. A Python script turns the
+summaries into the figures, the statistical tests, and the tables of Chapter~6, and a final script
+freezes a campaign with checksums, an archive and a snapshot of the source code.
+
+\section{Testing}
+\label{sec:testing}
+
+Table~\ref{tab:tests} lists the test suites. Several are \emph{discriminating}: they must fail for the
+weaker modes and pass for the stronger ones, which shows both that the protocols work and that the tests
+can detect the problems they look for. All tests pass, including under Go's race detector.
+
+\begin{table}[!htbp]
+\centering
+\footnotesize
+\caption{Test suites and what they demonstrate}
+\label{tab:tests}
+\begin{tabular}{@{}L{3.1cm}L{10.8cm}@{}}
+\toprule
+Suite & What it checks \\
+\midrule
+\pkg{hlc} & all clock rules, including a regression test for the mid-term receive defect; a property test over 20{,}000 random send and receive events with clock skew (monotonicity, receive after send, bounded drift) \\
+\pkg{store} & last-writer-wins convergence when the same 2{,}000 writes are applied in random orders; replica-identifier tie-break; tombstones \\
+\pkg{buffer} & updates wait for cross-origin dependencies; FIFO per origin; transitive chains; 50 randomized executions in which the applied state must stay causally closed after every step \\
+\pkg{netem} & round trip equals twice the one-way delay; order preserved under jitter; partitions hold data and deliver it after the heal \\
+\pkg{cluster} (integration) & replication, deletion and convergence in all modes; a read after a completed write on another replica is stale only in the weak modes; the classic causal anomaly appears in eventual mode (5 of 5 trials) and never in causal mode (0 of 5) on asymmetric links; read-your-writes when a client moves; availability during a partition and convergence after the heal \\
+\pkg{verify} & every checker on hand-built histories containing each anomaly; end to end on real clusters: strong histories linearizable, causal histories free of causal violations, eventual histories not \\
+\pkg{bench} & generators against Zipf's law and the YCSB constant; driver end to end in every mode \\
+\pkg{runner} & every experiment specification expands correctly; topologies and partition schedules \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\section{Audit of the Mid-Term Prototype}
+\label{sec:audit}
+
+At the start of the final phase every component of the mid-term prototype was checked against its
+specification. Table~\ref{tab:audit} lists what was found. The first four items are correctness defects
+that made the mid-term ``strong'' and ``causal'' modes provide weaker guarantees than their names; the
+remaining items are methodological flaws that made the mid-term measurements unrepresentative. All were
+fixed before the experiments of Chapter~6, and each fix is covered by a test in Table~\ref{tab:tests}.
+
+\begin{table}[!htbp]
+\centering
+\footnotesize
+\caption{Findings of the audit of the mid-term prototype}
+\label{tab:audit}
+\begin{tabular}{@{}L{3.6cm}L{5.1cm}L{5.0cm}@{}}
+\toprule
+Finding & Consequence & Correction \\
+\midrule
+``Strong'' mode served reads from the local replica & reads could miss completed writes: not linearizable; a late local write could also overwrite a newer replicated value & multi-writer ABD with quorum reads and write-back; Porcupine confirms linearizability \\
+Causal dependencies tracked per replica, not per client, and only for reads & a client's dependencies could be lost when another client wrote; dependency lists grew without bound on read-heavy workloads & per-client causal context (dependency vector) carried by the client library \\
+HLC receive used $c+1$ instead of $\max(c, c_m)+1$ & a receive timestamp could be smaller than the message's & exact rule; regression and property tests \\
+Last-writer-wins had no tie-breaker & equal timestamps on two replicas could leave them different forever & replica identifier added to versions \\
+``Zipfian'' generator was effectively uniform & the most popular key received 0.11\% of requests instead of about 4\% & YCSB's generators, tested against Zipf's law \\
+One client thread, one target replica & throughput was the inverse of latency; all writes came from one replica, so replication effects were invisible & many concurrent sessions spread over all replicas \\
+Delay added only before sending replication messages & quorum replies were undelayed; no model of a real link & emulated links delaying both directions, in order \\
+Fire-and-forget replication & a lost message was never repaired & reliable outboxes with acknowledgements and retransmission \\
+Causal-ordering test found 0 violations in every mode & the test could not distinguish the modes & discriminating tests and history checking \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+The audit also explains the mid-term result in which strong consistency appeared faster than causal
+consistency: the ``strong'' mode was not paying for quorum reads, while the ``causal'' mode was paying for
+an unbounded, shared dependency list.

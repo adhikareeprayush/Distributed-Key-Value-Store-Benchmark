@@ -1,0 +1,38 @@
+flowchart TB
+    subgraph Clients["Load generator (bench) — one session per client"]
+        S1["Session<br/>causal context<br/>(causal mode)"]
+    end
+
+    subgraph Node["Replica i (one OS process, pinned to its own core)"]
+        direction TB
+        KV["KVStore gRPC<br/>Put / Get / Delete"]
+        P{"Protocol<br/>(--mode)"}
+        EV["Eventual<br/>local write + stream"]
+        CA["Causal<br/>wait for context,<br/>local write + deps"]
+        ST["Strong (ABD)<br/>quorum query + store"]
+        HLC["HLC (l, c, node)"]
+        STORE["Sharded store<br/>LWW on versions"]
+        BUF["Causal buffer<br/>per-origin FIFO queues,<br/>version vector"]
+        OUT["Outboxes<br/>FIFO stream per peer,<br/>acks + retransmit"]
+        RS["Replication gRPC<br/>Stream / QuorumRead / QuorumWrite"]
+        ADM["Admin HTTP<br/>metrics, state, partition"]
+        KV --> P
+        P --> EV & CA & ST
+        EV & CA & ST --> HLC
+        EV --> STORE
+        CA --> BUF --> STORE
+        EV & CA --> OUT
+        RS -->|"eventual"| STORE
+        RS -->|"causal"| BUF
+        RS -->|"strong"| STORE
+    end
+
+    NET["Emulated links (netem)<br/>one-way delay ± jitter, FIFO, partitions"]
+    PEERS["Replicas j ≠ i"]
+
+    S1 -->|"gRPC (undelayed)"| KV
+    OUT --> NET
+    ST -->|"quorum RPCs"| NET
+    NET --> PEERS
+    PEERS --> NET --> RS
+    RUNNER["Runner"] -.->|"start / reset / scrape / partition"| ADM

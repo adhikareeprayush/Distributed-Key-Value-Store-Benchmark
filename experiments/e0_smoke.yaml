@@ -1,0 +1,12 @@
+name: e0_smoke
+description: Pipeline check — every mode once, short runs, all checkers on.
+repetitions: 1
+defaults:
+  workload: bench/workloads/workload_a.yaml
+  threads: 6
+  warmup: 1s
+  duration: 3s
+  delay: 2ms
+  linearizability: true
+factors:
+  mode: [eventual, causal, strong]

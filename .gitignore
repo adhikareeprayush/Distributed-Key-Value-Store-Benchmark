@@ -1,0 +1,23 @@
+# Build artifacts
+bin/
+/node
+
+# Experiment results: keep runs.csv, manifest.json, spec.yaml, figures/, tables/
+# and REPORT.md in git; per-run directories (logs, histories) are bulky —
+# archive them with the release on Zenodo instead.
+results/**/runs/
+results/latest/
+results/pilot*/
+results/archives/
+results/**/campaign.log
+
+# Profiling captures
+*.prof
+
+# Python
+__pycache__/
+
+# Editor / OS
+*.swp
+.DS_Store
+guide/

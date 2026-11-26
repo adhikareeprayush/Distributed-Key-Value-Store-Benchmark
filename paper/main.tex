@@ -1,0 +1,275 @@
+% TriConsist paper draft (IEEE conference format; also fits the COMSNETS Graduate
+% Forum 4-page limit after trimming, or a 6-page PaPoC short paper with the ACM
+% template). Build on Overleaf or with: latexmk -pdf main.tex
+% Figures and tables come from ../results/{figures,tables} (analysis/report.py).
+\documentclass[conference]{IEEEtran}
+\usepackage{graphicx,booktabs,amsmath,url,xcolor}
+\usepackage[hidelinks]{hyperref}
+\graphicspath{{../results/campaign-2026-10-06/figures/}{../results/e8-2026-10-06/figures/}}
+\newcommand{\todo}[1]{\textcolor{red}{[TODO: #1]}}
+\newcommand{\sys}{TriConsist}
+
+\begin{document}
+\title{Paying for Consistency, Verified: Eventual, Causal and Linearizable
+Replication on One Stack}
+\author{\IEEEauthorblockN{Prayush Adhikari, Rajesh Thapa, Riva Koirala, Sagar Mainali}
+\IEEEauthorblockA{Department of Electronics and Computer Engineering, IOE Purwanchal Campus,
+Tribhuvan University, Dharan, Nepal}}
+\maketitle
+
+\begin{abstract}
+Choosing a consistency model is a trade between latency, availability and the anomalies
+applications must tolerate, yet measurements of that trade usually come from systems that
+differ in more than their consistency protocol, and rarely show which guarantee was actually
+delivered. We present \sys{}, a replicated key-value store in which an eventually consistent
+protocol, a causal-delivery protocol based on hybrid logical clocks, and a linearizable
+majority-quorum (ABD) protocol share one storage layer, transport, client API, workload
+driver and emulated network. Every benchmark run is verified: we check each recorded history
+for linearizability, causal consistency, session guarantees and staleness. Under emulated
+inter-replica delays from 0 to 50\,ms (1\,080 runs), linearizable reads and writes cost exactly
+one and two round trips (2.00 and 4.00\,ms per ms of one-way delay), so strong consistency is
+4--241$\times$ slower than eventual consistency, while causal consistency costs 3--7\% throughput.
+Every causal and strong history was free of causal and session anomalies, every strong history
+checked was linearizable, and eventual consistency produced hundreds of thousands of anomalies.
+We further show that, with sticky clients, dependency waiting in the causal store and causal
+anomalies in the eventual store occur only when inter-replica delays violate the triangle
+inequality---a condition known from causal multicast but, to our knowledge, not previously stated
+or measured for replicated key-value stores---and that clients moving between replicas, not
+dependency tracking, dominate the cost of causal consistency.
+The artifact, including all raw data, is open source.
+\end{abstract}
+
+\section{Introduction}
+Replicated data stores let applications pick a point on the consistency spectrum. At one end,
+eventual consistency~\cite{viotti} accepts every write locally and propagates it later; at the
+other, linearizability~\cite{linearizability} makes the replicated store behave like a single
+copy at the price of coordination on every operation and of unavailability under
+partitions~\cite{cap}. Causal consistency~\cite{lamport,cops} sits between them: it is the
+strongest model that remains available under partitions, and it removes the most confusing
+anomalies of eventual consistency, such as observing a reply before the message it answers.
+
+Practitioners and students choose among these models largely from qualitative arguments. Where
+measurements exist, they compare levels implemented on top of a single replication scheme ---
+Pileus routes reads of different consistency levels to different replicas of one
+primary-backup system~\cite{pileus}, and Quelea enforces levels in a shim over
+Cassandra~\cite{quelea} --- or they compare only two tiers in one codebase (eventual and causal
+in DKVF~\cite{dkvf}, Cure~\cite{cure} and Anna~\cite{anna}; causal and strong in
+UniStore~\cite{unistore} and Indigo~\cite{indigo}), or they compare levels across different
+database engines~\cite{ferreira2025}. Benchmark harnesses rarely check what they deliver; Paxi
+checks linearizability but implements no causal protocol~\cite{paxi}, and consistency checkers
+such as Elle~\cite{elle} or causal-consistency checkers~\cite{zennou,ouyang} are used without a
+performance comparison.
+
+To our knowledge, no study benchmarks distinct eventual, causal-delivery and
+quorum-linearizable replication \emph{protocols} over a shared stack while verifying every run
+against each consistency model. This paper makes the following contributions:
+\begin{itemize}
+\item \textbf{A controlled multi-protocol testbed.} Three replication protocols share storage,
+transport, client library, workload driver and an emulated network, so measured differences are
+attributable to the protocol (\S\ref{sec:system}).
+\item \textbf{Verified benchmarking.} Each run's client history is checked for linearizability,
+causal consistency (the bad patterns of Bouajjani et al.~\cite{bouajjani} and causal+ under the
+store's last-writer-wins order), session guarantees~\cite{sessions} and PBS-style
+staleness~\cite{pbs}; the weaker protocols serve as negative controls (\S\ref{sec:method}).
+\item \textbf{The price of each step up the spectrum}: latency, throughput, messages, metadata,
+CPU and availability under LAN and emulated WAN delays, reported with the anomaly rate each
+step removes and compared against an analytical latency model (\S\ref{sec:eval}).
+\item \textbf{When causal consistency costs visibility.} We state and measure the condition under
+which updates must wait for their dependencies: a violation of the triangle inequality in the
+one-way delay matrix. The mechanism is the classical ``triangle inequality'' causal-order
+violation of causal multicast~\cite{adelstein95,mattern95} and is implicit in Saturn's notion of
+optimal visibility~\cite{saturn}; it explains when the naturally consistent order assumed by
+optimistic designs~\cite{pocc} holds, and such violations are common between cloud
+regions~\cite{geococo,lumezanu09}.
+\end{itemize}
+
+\section{Background}
+\textbf{Consistency models.} Eventual consistency guarantees only convergence once updates stop.
+Causal consistency requires every replica to respect the happens-before order~\cite{lamport}
+induced by session order and reads-from; causal+ adds convergence of concurrent
+writes~\cite{cops}. Linearizability requires every operation to appear to take effect atomically
+between its invocation and response~\cite{linearizability}.
+
+\textbf{Hybrid logical clocks} (HLC)~\cite{hlc} pair a physical component $l$ with a counter $c$
+so that $e \rightarrow f \Rightarrow (l,c)_e < (l,c)_f$ while staying close to physical time;
+CausalSpartan builds causal consistency on HLC~\cite{causalspartan}. We append the replica id as
+a tie-breaker, making timestamps a total order usable for last-writer-wins.
+
+\textbf{ABD.} Attiya, Bar-Noy and Dolev's emulation of a register over majority
+quorums~\cite{abd}, in its multi-writer form, writes in two phases (query the highest version,
+store a larger one) and reads by querying a majority and writing back the newest value when
+replies disagree. It is linearizable and tolerates a minority of failures.
+
+\section{System}\label{sec:system}
+\todo{Fig.~1 architecture (docs/architecture.mmd); Table~3 protocol comparison: round trips,
+messages and metadata per operation.}
+
+\textbf{Shared substrate.} Each replica is a Go process with a sharded in-memory store in which
+every write, local or remote, is applied by last-writer-wins on HLC versions. Replicas
+communicate over gRPC; every inter-replica connection passes through a user-space link emulator
+that delays bytes in both directions by a configured one-way latency and jitter while preserving
+order, and can block a link to emulate a partition.
+
+\textbf{Eventual.} A replica applies a client write locally, replies, and appends the update to
+one reliable FIFO stream per peer (batched, acknowledged, retransmitted after reconnects). Reads
+are local.
+
+\textbf{Causal.} Each client session carries a causal context: for every origin replica, the
+newest version it has read or written. Writes carry the writer's context as a dependency vector.
+A replica applies a remote update from origin $j$ only when its applied version vector covers
+the update's dependencies for every origin $k \neq j$ (FIFO delivery covers $j$); otherwise the
+update waits in a per-origin queue. A replica serving a client that moved from another replica
+first waits until it covers the client's context. This is the dependency-vector scheme of lazy
+replication used per data centre by Cure~\cite{cure} and CausalSpartan~\cite{causalspartan}.
+
+\textbf{Strong.} Multi-writer ABD over majority quorums with HLC versions as tags; the
+coordinator counts as one quorum member and returns at the first majority.
+
+\section{Methodology}\label{sec:method}
+\textbf{Testbed.} \todo{Table~1 from results/*/manifest.json.} All replicas run on one host, each
+pinned to its own physical core; the load generator uses the remaining cores. Emulated one-way
+delays range from 0 to 50\,ms; the emulator adds $\approx$0.2\,ms per hop, which we report.
+Topologies: uniform, one slow link ($k\times$), and a three-region matrix.
+
+\textbf{Workloads.} YCSB~\cite{ycsb} core workloads A, B, C and F plus a write-heavy mix, 1000
+records, scrambled-Zipfian keys ($\theta = 0.99$)~\cite{gray94} or uniform keys; closed-loop
+clients spread over replicas, sticky or migrating between replicas.
+
+\textbf{Verification.} Every written value is unique, so each read identifies the write it
+observed (a differentiated history). Linearizability is checked per key with
+Porcupine~\cite{porcupine,pcomp}; causal consistency by computing the causal order with vector
+clocks over sessions and searching for the bad patterns of~\cite{bouajjani}; we also flag reads
+that return a version older than a same-key write in their causal past. Staleness follows
+PBS~\cite{pbs} and $\Delta$-atomicity~\cite{golab}. Histories of the fastest runs were capped
+at 400\,000 operations; removing operations from a history cannot create a violation, so counts
+on capped histories are lower bounds.
+
+\textbf{Statistics.} Each configuration runs $\geq 5$ times in randomized order on a fresh
+cluster. We report means with 95\% Student-$t$ confidence intervals over runs and compare modes
+with Mann--Whitney U tests and Holm correction, following~\cite{hoefler,papadopoulos}.
+
+\section{Evaluation}\label{sec:eval}
+\subsection{What does each mode cost as latency grows? (RQ1)}
+\begin{figure}[t]\centering
+\includegraphics[width=\columnwidth]{fig05_latency_vs_delay}
+\caption{p50 read and write latency and throughput vs one-way inter-replica delay. Dotted lines:
+ABD model (reads $2d$, writes $4d$).}\label{fig:delay}
+\end{figure}
+Fig.~\ref{fig:delay} confirms the ABD cost model: strong-mode median read latency grows by
+2.00\,ms and write latency by 4.00\,ms per millisecond of one-way delay ($R^2 = 1.000$, five runs
+per point), i.e., one and two round trips to the nearest majority. Eventual and causal latency stays
+at 0.60--0.67\,ms from 0 to 50\,ms because both answer from the local replica. Consequently strong
+throughput (Workload~A, 32 clients) falls from 11\,992 to 209\,ops/s, while eventual and causal
+sustain about 50\,k and 46.5\,k\,ops/s at every delay. Strong mode is 4.3$\times$ slower than
+eventual consistency on a LAN, 51$\times$ at 10\,ms and 241$\times$ at 50\,ms; it also spends
+4.6$\times$ more CPU and 5$\times$ more messages per operation. All 36 pairwise throughput
+comparisons are significant (Welch $t$ on log throughput, Holm-adjusted $p \leq 4\cdot10^{-4}$).
+
+\subsection{Where does causal consistency's cost come from? (RQ2)}
+Relative to eventual consistency, causal mode costs 7.4\% throughput on Workload~A (95\% CI
+[6.0, 8.9]\%) and 3.1\% on the read-only Workload~C, 11\% more CPU and 32\% more bytes per
+operation (three dependency entries per update). The larger costs depend on the network and on
+the clients. With sticky clients, per-origin FIFO links and full-mesh propagation, an update from
+replica $i$ can reach replica $k$ after an update that depends on it only along a chain
+$i \rightarrow j \rightarrow k$ with $d(i,k) > d(i,j) + \tau + d(j,k)$, where $\tau \geq 0$ is the
+client's read-to-write gap at $j$: the one-way delay matrix must violate the triangle inequality,
+the causal-order violation studied for causal multicast~\cite{adelstein95,mattern95} and implicit
+in Saturn's optimal-visibility definition~\cite{saturn}. Our measurements match this condition:
+updates wait in the causal buffer only on topologies where one link is slower than the two-hop
+path around it (12--34\% of updates buffered, median visibility 10.5$\rightarrow$44.2\,ms); with
+uniform delays, and with a three-region matrix whose links are far longer but satisfy the
+triangle inequality, no update waits. A dedicated sweep (Fig.~\ref{fig:triangle}) slows one
+link to $k$ times the others: every run with $k \leq 2$ buffered at most 0.018\% of updates and
+every run with $k > 2$ at least 1.08\% (a 100$\times$ jump between $k = 2$ and $2.25$, rising to
+34\%), while eventual mode showed causal anomalies in 0/20 runs for $k \leq 2$ and 14/25 runs for
+$k > 2$ (Fisher $p = 4\cdot10^{-5}$), growing from 3 to 1\,192 per run as $k$ rises from 3 to 6.
+
+\begin{figure}[t]\centering
+\includegraphics[width=\columnwidth]{fig15_triangle_sweep}
+\caption{One link slowed to $k$ times the others (base 10\,ms). Causal buffering and
+eventual-mode anomalies start exactly where the triangle inequality is violated ($k > 2$,
+dotted line).}\label{fig:triangle}
+\end{figure} The condition
+assumes fixed delays (jitter can violate near-equal triangles) and dependency-vector protocols;
+scalar stable-time designs wait for the farthest replica regardless~\cite{saturn}.
+
+Consistent with the stickiness requirement of highly available causal systems~\cite{hat} and
+earlier migration measurements~\cite{saturn,gesto}, client migration dominates the cost of causal
+consistency: when clients move between replicas, causal mode preserves every guarantee by making
+the new replica wait for the client's causal past (p99 wait $\approx$ the slowest link,
+11--63\,ms), and with closed-loop clients throughput drops from 46\,k to 1.7--7.3\,k\,ops/s.
+
+\subsection{Which anomalies does each mode exhibit? (RQ3)}
+\begin{figure}[t]\centering
+\includegraphics[width=\columnwidth]{fig10_anomaly_matrix}
+\caption{Anomaly rates found by the history checkers.}\label{fig:anomalies}
+\end{figure}
+Across all 680 causal and strong runs the checkers found no causal and no session
+violations; none of the 280 strong runs served a stale read, and all 65 strong histories checked
+with Porcupine were linearizable (no timeouts). Eventual consistency produced 479\,204 causal and
+178\,670 session violations in 60 runs; with sticky clients it produced them only on the topology
+that violates the triangle inequality (10/10 runs vs.\ 0/20, Fisher $p = 3\cdot10^{-8}$). Causal
+mode still served 10--36\% stale reads with sticky clients: it is causally consistent but, as
+expected, not linearizable.
+
+\subsection{Partitions (RQ4) and scale (RQ5)}
+During a partition that isolates one replica (Fig.~12), strong mode serves no operations on the
+isolated replica while the majority continues at full rate, and its histories stay linearizable;
+eventual and causal mode stay available on both sides and drain their replication backlog within
+0.7--1.7\,s of the heal. Growing the cluster from three to five replicas doubles strong mode's
+messages per operation and costs 23\% of its LAN throughput, but leaves its latency unchanged at
+10\,ms uniform delay, since a majority is still one round away.
+
+\section{Related Work}
+\textbf{Multiple levels in one system.} Pileus~\cite{pileus} offers six read guarantees over
+primary-backup replication and reports per-level latency; Quelea~\cite{quelea} enforces eventual,
+causal and strong contracts in a shim over Cassandra; Correctables~\cite{correctables} expose
+incremental weak-then-strong results; MongoDB offers causal sessions on a cluster-wide logical
+clock~\cite{mongocausal} and tunable read and write concerns~\cite{mongotunable}. Ferreira et
+al.\ benchmark weak and strong settings of three databases~\cite{ferreira2025}. \sys{} differs in
+running three distinct replication protocols on one stack and verifying each run.
+
+\textbf{Two-tier comparisons.} DKVF~\cite{dkvf}, Cure~\cite{cure}, Anna~\cite{anna},
+Bolt-on~\cite{bolton} and TCCStore~\cite{tccstore} compare eventual and causal designs;
+RedBlue~\cite{redblue}, PoR~\cite{por}, Indigo~\cite{indigo} and UniStore~\cite{unistore} combine
+causal and strong operations; ChainReaction~\cite{chainreaction} compares causal+ against stores
+built on other engines. Paxi~\cite{paxi} benchmarks strongly consistent protocols and checks
+linearizability.
+
+\textbf{Network topology and causal order.} Causal multicast work identified message reordering
+caused by violations of the triangle inequality~\cite{adelstein95,mattern95}; Saturn defines
+optimal visibility over dependency paths and supports client migration~\cite{saturn}, as does
+Gesto~\cite{gesto}; POCC observes that replication usually delivers dependencies first and
+optimises for it~\cite{pocc}; HAT shows that causal consistency requires sticky
+clients~\cite{hat}. Triangle-inequality violations are common on the Internet~\cite{lumezanu09}
+and between cloud regions~\cite{geococo}. We connect these lines: on one stack, we measure that
+the triangle inequality decides whether causal stores wait and eventual stores misorder.
+
+\textbf{Checking consistency.} Porcupine~\cite{porcupine} and P-compositionality~\cite{pcomp}
+check linearizability; Bouajjani et al.\ characterise causal consistency by bad
+patterns~\cite{bouajjani}, used by tools that check real databases~\cite{zennou,ouyang};
+Elle~\cite{elle} infers transactional anomalies; PBS~\cite{pbs} and Golab et
+al.~\cite{golab} quantify staleness.
+
+\section{Threats to Validity}
+Single host (shared memory bandwidth; mitigated by core pinning); emulated rather than real WAN
+links (no loss or bandwidth limits); one shared physical clock (used for visibility latency);
+in-memory full replication without sharding; $N \leq 5$; closed-loop clients understate tail
+latency beyond saturation, so we report full throughput--latency curves.
+
+\section{Conclusion}
+On one shared stack and with every run verified, each step up the consistency spectrum
+behaved exactly as its guarantee predicts: linearizability costs one or two round trips per
+operation and availability under partition; causal consistency costs a few percent of throughput
+for sticky clients, but its delivery delays appear only on triangle-inequality-violating
+topologies, and its real price is paid by clients that move between replicas.
+Future work: validation on real machines and cloud regions, sharding, durability, and
+transactional causal consistency.
+
+\section*{Artifact}
+Code, experiment specifications, raw results and analysis scripts: \todo{repository URL and
+Zenodo DOI}.
+
+\bibliographystyle{IEEEtran}
+\bibliography{references}
+\end{document}

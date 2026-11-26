@@ -1,0 +1,16 @@
+{
+ "spec": "e5_partition",
+ "spec_file": "experiments/e5_partition.yaml",
+ "runs": 15,
+ "started": "2026-10-06T05:51:24.384901742+05:45",
+ "git_commit": "9b3bb8a2aca4573f48886e574392567dacd9fbc8",
+ "git_dirty": true,
+ "go_version": "go1.26.5-X:nodwarf5",
+ "kernel": "Linux 7.1.4-arch1-1 x86_64",
+ "cpu": "AMD Ryzen 7 5800H with Radeon Graphics",
+ "num_cpu": 16,
+ "mem_total": "14149568 kB",
+ "cpu_governor": "performance",
+ "cpu_boost": "1",
+ "taskset_available": true
+}

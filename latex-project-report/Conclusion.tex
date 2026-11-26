@@ -1,0 +1,67 @@
+\chapter{CONCLUSION AND FUTURE WORK}
+\label{ch:conclusion}
+
+\section{Conclusion}
+
+This project built \sys{}, a replicated key-value store in which eventual, causal and strong replication
+protocols share one storage layer, transport, client library, benchmark driver and emulated network, and
+in which every benchmark run is checked against all three consistency models. An audit at the start of
+the final phase showed that the mid-term prototype's ``strong'' and ``causal'' modes did not provide the
+guarantees their names claimed; after correcting them, 1{,}170 runs answered the research questions as
+follows.
+
+\begin{description}[leftmargin=3.2em,style=nextline]
+\item[RQ1] Eventual and causal latency is independent of inter-replica delay, while linearizable reads and
+writes cost exactly one and two round trips (1.995 and 3.996~ms per millisecond of one-way delay). Strong
+consistency therefore delivered 4 times less throughput than eventual consistency on a local network and
+241 times less at 50~ms one-way delay.
+\item[RQ2] With clients that stay on one replica, causal consistency cost 3--7\% throughput, 11\% more CPU
+and 32\% more bytes per operation. Updates had to wait for their dependencies only when the network's delays
+violated the triangle inequality, with a sharp threshold exactly where the theory predicts. The dominant
+cost of causal consistency is clients moving between replicas, which reduced throughput 6--28 times.
+\item[RQ3] Every mode delivered exactly its guarantee: no causal or session violation in 680 causal and
+strong runs, every checked strong history linearizable, and hundreds of thousands of anomalies in
+eventual mode. Causal consistency still served stale reads, as its definition allows.
+\item[RQ4] During a partition, strong consistency stopped serving the isolated replica's clients while the
+majority continued, and eventual and causal consistency remained available on both sides and recovered
+within two seconds of the heal.
+\item[RQ5] A larger cluster doubled message costs in every mode and reduced strong consistency's
+throughput on a local network; key skew affected staleness and write-backs but not throughput.
+\end{description}
+
+\section{Contributions}
+
+\begin{enumerate}[leftmargin=1.6em]
+\item An open-source testbed in which three distinct replication protocols share everything except the
+protocol, so that measured differences can be attributed to the protocol.
+\item Verified benchmarking: every performance number is paired with the guarantee observed in the same
+run, using linearizability, causal, session and staleness checks, with the weaker modes as negative
+controls.
+\item Quantified costs of each step up the consistency spectrum, with confidence intervals and a latency
+model that the measurements match.
+\item A statement and measurement, for causally consistent key-value stores, of the condition under which
+updates must wait for their dependencies---a violation of the triangle inequality---together with the
+finding that client mobility, rather than dependency tracking, dominates the cost of causal consistency.
+\item An audit of a realistic student prototype showing how consistency modes can be mislabelled, and how
+discriminating tests and history checking catch it.
+\end{enumerate}
+
+\section{Limitations}
+
+The store keeps data in memory, replicates every key on every replica and has at most five replicas. All
+experiments ran on one machine with emulated links that model delay and jitter but not loss or bandwidth
+limits. The causal protocol uses dependency vectors; protocols based on a global stable time behave
+differently. Section~\ref{sec:threats} discusses these threats in detail.
+
+\section{Future Work}
+
+\begin{itemize}[leftmargin=1.4em]
+\item \textbf{Real machines and cloud regions.} Repeat the key experiments on separate machines and on
+virtual machines in several cloud regions, including measured latency matrices that violate the triangle
+inequality.
+\item \textbf{Mitigating client mobility.} Evaluate techniques that reduce the waiting of moving clients,
+such as migration support in the style of Saturn~\cite{bravo2017saturn}.
+\item \textbf{Broader protocols.} Add a stable-time causal protocol and a leader-based strong protocol to
+compare different implementations of the same guarantee.
+\item \textbf{Durability and sharding.} Add a write-ahead log and partition keys across replica groups.
+\end{itemize}

@@ -1,0 +1,223 @@
+\chapter{RELATED THEORY}
+\label{ch:theory}
+
+This chapter introduces the concepts the rest of the report relies on: the three consistency models,
+the clocks and protocols that implement them, the condition under which causal updates must wait,
+and the techniques used to check consistency from observed histories.
+
+\section{Histories and Consistency Models}
+
+Clients interact with a replicated store through operations: a \emph{write} $w(x,v)$ stores value $v$
+under key $x$, and a \emph{read} $r(x)$ returns a value. Each operation has an invocation time and a
+response time. The \emph{history} of an execution is the set of all operations with their arguments,
+results and times. A consistency model is a predicate on histories: it states which results a read
+may legally return~\cite{vogels2009eventually}.
+
+Two relations between operations are central. \emph{Session order} ($\xrightarrow{so}$) orders the
+operations of one client in the order it issued them. \emph{Read-from} ($\xrightarrow{wr}$) links a
+write to every read that returned its value. Following Lamport's happens-before
+relation~\cite{lamport1978time}, the \emph{causal order} $\xrightarrow{co}$ is the transitive closure of
+both: $a \xrightarrow{co} b$ if $b$ could have been influenced by $a$.
+
+\textbf{Linearizability}~\cite{herlihy1990linearizability} requires that every operation appear to take
+effect atomically at some instant between its invocation and its response, so that all clients see a
+single total order consistent with real time. A read that starts after a write has completed must
+return that write or a later one. Linearizability is \emph{local}: a history is linearizable if and
+only if the sub-history of every key is linearizable~\cite{herlihy1990linearizability}, which allows
+checking key by key.
+
+\textbf{Causal consistency} requires every client to observe causally related writes in causal order:
+if $w_1 \xrightarrow{co} w_2$ and a client has observed $w_2$, it must not afterwards observe a state
+older than $w_1$. Concurrent writes may be observed in different orders by different clients.
+\emph{Causal+} consistency adds convergence: replicas that have received the same writes hold the same
+state~\cite{lloyd2011cops}.
+
+\textbf{Eventual consistency} only guarantees that if writes stop, all replicas eventually hold the same
+value~\cite{vogels2009eventually}. It permits stale reads and reads that violate causal order.
+
+\textbf{Session guarantees}~\cite{terry1994session} are client-centric properties weaker than causal
+consistency: \emph{read your writes} (a client sees its own earlier writes), \emph{monotonic reads}
+(a client never sees an older state after a newer one), \emph{monotonic writes} and
+\emph{writes follow reads}. Causal consistency implies all four.
+
+The CAP theorem~\cite{gilbert2002brewer} shows that no system can be both linearizable and available
+when the network is partitioned; causal consistency, by contrast, can remain available on both sides of
+a partition~\cite{lloyd2011cops}. Figure~\ref{fig:spectrum} summarises the spectrum.
+
+\begin{figure}[!htbp]
+\centering
+\begin{tikzpicture}[font=\small,
+  box/.style={draw,rounded corners=3pt,minimum width=3.6cm,minimum height=1.25cm,align=center,fill=#1},
+  box/.default=white]
+\node[box=blue!8] (e) {\textbf{Eventual}\\[-2pt]{\footnotesize converge when idle}};
+\node[box=orange!10,right=0.9cm of e] (c) {\textbf{Causal (+)}\\[-2pt]{\footnotesize respect happens-before}};
+\node[box=green!10,right=0.9cm of c] (s) {\textbf{Linearizable}\\[-2pt]{\footnotesize single-copy, real time}};
+\draw[-{Latex[length=2.5mm]},thick] ($(e.south west)+(0,-0.45)$) -- node[below,font=\footnotesize]{stronger guarantees, fewer anomalies, more coordination} ($(s.south east)+(0,-0.45)$);
+\node[above=2pt of e,font=\footnotesize,text=gray] {available under partition};
+\node[above=2pt of c,font=\footnotesize,text=gray] {available under partition};
+\node[above=2pt of s,font=\footnotesize,text=gray] {needs a majority};
+\end{tikzpicture}
+\caption{The consistency spectrum studied in this project}
+\label{fig:spectrum}
+\end{figure}
+
+\section{Hybrid Logical Clocks}
+
+Lamport's logical clocks~\cite{lamport1978time} assign increasing integers such that
+$a \rightarrow b$ implies $\mathit{clock}(a) < \mathit{clock}(b)$, but carry no information about real
+time. Hybrid Logical Clocks (HLC)~\cite{kulkarni2014logical} combine both: a timestamp is a pair $(l, c)$
+where $l$ is the largest physical time the node has seen and $c$ counts events that share the same
+$l$. Algorithm~2.1 gives the rules; $pt$ is the node's physical clock.
+
+\begin{figure}[!htbp]
+\centering
+\begin{minipage}{0.92\textwidth}
+\hrule\smallskip
+\textbf{Algorithm 2.1} Hybrid Logical Clock at one node (state $l, c$)
+\smallskip\hrule\smallskip
+\small
+\textbf{Send or local event:}\quad $l' \gets \max(l, pt)$;\quad \textbf{if} $l' = l$ \textbf{then} $c \gets c+1$ \textbf{else} $c \gets 0$;\quad $l \gets l'$\\[3pt]
+\textbf{Receive message stamped $(l_m, c_m)$:}\quad $l' \gets \max(l, l_m, pt)$\\
+\hspace*{1.5em}\textbf{if} $l' = l = l_m$ \textbf{then} $c \gets \max(c, c_m)+1$\\
+\hspace*{1.5em}\textbf{else if} $l' = l$ \textbf{then} $c \gets c+1$\\
+\hspace*{1.5em}\textbf{else if} $l' = l_m$ \textbf{then} $c \gets c_m+1$\\
+\hspace*{1.5em}\textbf{else} $c \gets 0$;\qquad $l \gets l'$
+\smallskip\hrule
+\end{minipage}
+\end{figure}
+
+HLC guarantees that $a \rightarrow b$ implies $(l,c)_a < (l,c)_b$ in lexicographic order, that a node's
+timestamps strictly increase, and that $l$ never exceeds the largest physical clock in the
+system~\cite{kulkarni2014logical}. Its size is constant, unlike vector clocks whose size grows with the
+number of nodes. The first case of the receive rule matters: using $c+1$ instead of
+$\max(c, c_m)+1$ can produce a receive timestamp \emph{smaller} than the message's, breaking the
+causality guarantee. Our mid-term prototype contained exactly this defect (Section~\ref{sec:audit}).
+
+\section{Last-Writer-Wins and Convergence}
+
+When two clients write the same key concurrently at different replicas, replicas must agree on the
+winner. \emph{Last-writer-wins} (LWW) keeps the write with the larger timestamp. If timestamps form a
+strict total order---we append the replica identifier to $(l, c)$ as a tie-breaker---then replicas
+that apply the same set of writes in any order reach the same state, which is exactly convergence.
+Without the tie-breaker, two writes stamped with equal $(l,c)$ at different replicas can leave the
+replicas permanently different.
+
+\section{Causal Delivery with Dependency Vectors}
+\label{sec:theory-causal}
+
+With full replication over first-in, first-out (FIFO) links, causal consistency can be enforced with
+one dependency entry per replica, the approach used per data centre by
+Cure~\cite{akkoorath2016cure} and CausalSpartan~\cite{roohitavaf2017causalspartan}:
+
+\begin{itemize}[leftmargin=1.4em]
+\item Every write is stamped at its origin replica with an HLC timestamp; an origin's timestamps
+increase in the order it sends its updates.
+\item Each client keeps a \emph{causal context}: for each origin replica, the newest timestamp the client
+has read or written. A write carries the writer's context as its \emph{dependency vector}.
+\item Each replica keeps an \emph{applied version vector} $VV$, where $VV[j]$ is the newest update from
+origin $j$ applied locally. Because links are FIFO, $VV[j] \geq t$ means that every update from $j$ up
+to $t$ has been applied.
+\item A remote update $u$ from origin $j$ is applied only when $VV[k] \geq u.\mathit{deps}[k]$ for every
+other origin $k$; otherwise it waits in a \emph{causal buffer}. Only the oldest waiting update of each
+origin is eligible, preserving FIFO order.
+\end{itemize}
+
+Since an update becomes visible only after everything in its writer's context, and that context covers
+everything the writer read or wrote (each value it read was itself applied only after its own
+dependencies), the visible state of every replica is \emph{causally closed}. A replica serving a client
+that has moved from another replica first waits until its $VV$ covers the client's context, which
+preserves read-your-writes and monotonic reads for moving clients.
+
+\section{Quorum Replication: the ABD Register}
+
+Attiya, Bar-Noy and Dolev showed how to emulate a linearizable register over message passing using
+majority quorums~\cite{attiya1995sharing}. In its multi-writer form, every value carries a tag (here, an
+HLC timestamp with a replica tie-breaker) and:
+
+\begin{itemize}[leftmargin=1.4em]
+\item a \textbf{write} queries a majority for the highest tag, chooses a strictly larger tag, and stores
+the value at a majority (two round trips);
+\item a \textbf{read} queries a majority and, if the replies disagree, writes the newest value back to a
+majority before returning it (one round trip, or two with write-back).
+\end{itemize}
+
+Any two majorities intersect, so every read sees the latest completed write, and the write-back
+prevents a later read from returning an older value. With one-way delay $d$ to the nearest majority
+peer, the model predicts a read latency of about $2d$ and a write latency of about $4d$; and a replica
+cut off from the majority cannot complete any operation. Experiment~E2 tests this model directly.
+
+\section{When Must Causal Updates Wait? The Triangle Inequality}
+\label{sec:theory-triangle}
+
+Consider three replicas $i$, $j$, $k$ with one-way delays $d(\cdot,\cdot)$ and clients that stay on one
+replica (Figure~\ref{fig:triangle-theory}). A client at $i$ writes $x$. The update reaches $j$ after
+$d(i,j)$; a client at $j$ reads it and, after a gap $\tau \geq 0$, writes $y$, which depends on $x$. The
+update $y$ reaches $k$ at time $d(i,j)+\tau+d(j,k)$, while $x$ reaches $k$ directly at time $d(i,k)$.
+Replica $k$ receives $y$ before $x$---and must buffer it, or, without causal delivery, may expose $y$
+without $x$---only if
+\begin{equation}
+d(i,k) \;>\; d(i,j) + \tau + d(j,k).
+\label{eq:triangle}
+\end{equation}
+Because $\tau \geq 0$, this requires the delay matrix to \emph{violate the triangle inequality}. Under
+the stated assumptions (sticky clients, FIFO links, every update sent directly from its origin, fixed
+delays), causal waiting and eventual-mode causal anomalies can occur only on such topologies. The
+same ``triangle inequality'' property was identified for causal \emph{message delivery} by Mattern and
+F\"unfrocken~\cite{mattern1995nonblocking} and is implicit in Saturn's definition of optimal update
+visibility~\cite{bravo2017saturn}; Experiments E3, E4 and E8 measure it in a key-value store.
+
+\begin{figure}[!htbp]
+\centering
+\begin{tikzpicture}[font=\small,
+  rep/.style={circle,draw,thick,minimum size=0.95cm,fill=gray!8}]
+\node[rep] (i) at (0,0) {$i$};
+\node[rep] (j) at (3.4,2.2) {$j$};
+\node[rep] (k) at (6.8,0) {$k$};
+\draw[-{Latex[length=2.5mm]},thick,blue!60!black] (i) -- node[above left,align=center]{$x$ after\\$d(i,j)$} (j);
+\draw[-{Latex[length=2.5mm]},thick,orange!80!black] (j) -- node[above right,align=center]{$y$ (depends on $x$)\\after $\tau + d(j,k)$} (k);
+\draw[-{Latex[length=2.5mm]},very thick,red!70!black,dashed] (i) -- node[below,align=center]{$x$ directly, after $d(i,k)$\\(slow link)} (k);
+\end{tikzpicture}
+\caption{A dependent update can overtake its cause only if the direct link is slower than the two-hop path}
+\label{fig:triangle-theory}
+\end{figure}
+
+With variable (jittery) delays, a triangle that holds with near-equality can occasionally be violated;
+and protocols that make updates visible only after a global stable time (such as GentleRain) wait for
+the farthest replica regardless of the triangle~\cite{bravo2017saturn}. The condition therefore
+applies to dependency-checking protocols such as the one used here.
+
+\section{Verifying Consistency from Histories}
+\label{sec:theory-verify}
+
+Instead of proving a protocol correct, a system can be tested by recording the history of an execution
+and checking it against the model. If every written value is unique (a \emph{differentiated history}),
+each read identifies exactly the write it observed, which makes the checks precise.
+
+\textbf{Linearizability} checking searches for a total order of operations that respects real time and
+the sequential semantics of a register. The problem is computationally hard in general, but practical checkers
+such as Porcupine~\cite{athalye2017porcupine} handle realistic histories by checking each key
+separately (using locality) and pruning the search; a check that exceeds its time limit is reported as
+\emph{unknown}, never as a pass.
+
+\textbf{Causal consistency} can be checked in polynomial time for differentiated histories by searching
+for \emph{bad patterns}~\cite{bouajjani2017verifying}: a cycle in the causal order (CyclicCO); a read of
+a value no write produced (ThinAirRead); a read that returns the initial value although a write to the
+same key precedes it causally (WriteCOInitRead); and a read that returns $w_1$ although another write
+$w_2$ to the same key satisfies $w_1 \xrightarrow{co} w_2 \xrightarrow{co} r$ (WriteCORead).
+
+\textbf{Staleness} measures how far a read lags behind the latest completed write. Following
+Probabilistically Bounded Staleness (PBS)~\cite{bailis2012pbs}, a read is stale if a newer version had
+already been written and acknowledged before the read began; its \emph{k-staleness} is the number of
+such versions it missed and its \emph{t-staleness} is how long the newest of them had been complete.
+A linearizable store never returns a stale read.
+
+\section{YCSB Workloads and Key Popularity}
+
+The Yahoo! Cloud Serving Benchmark (YCSB)~\cite{cooper2010ycsb} defines standard key-value workloads:
+Workload~A (50\% reads, 50\% updates), B (95\% reads), C (read-only), and F (50\% reads, 50\%
+read-modify-write), among others. Keys are chosen by a request distribution; YCSB's default
+\emph{Zipfian} distribution, generated with the algorithm of Gray et al.~\cite{gray1994quickly}, makes a
+few keys much more popular than the rest (with skew $\theta = 0.99$, the most popular of 1{,}000 keys
+receives roughly 4\% of requests in YCSB's scrambled variant, against 0.1\% under a uniform
+distribution). Skew matters for consistency because popular keys are written and read concurrently
+more often.

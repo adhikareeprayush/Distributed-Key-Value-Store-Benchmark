@@ -1,0 +1,152 @@
+%======================================================================
+%  Final Report — Major Project, BCT, IOE Purwanchal Campus
+%  Build:  tectonic main.tex     (or)    latexmk -pdf main.tex   (or) Overleaf
+%  Tables in tables/ are generated from the frozen experiment data by
+%  analysis/final_report_tables.py — regenerate them rather than editing.
+%======================================================================
+\documentclass[12pt]{report}
+
+%----------------------------------------------------------------------
+%  PROJECT DETAILS — edit here only
+%----------------------------------------------------------------------
+\newcommand{\projecttitle}{Performance and Correctness of Eventual, Causal, and Strong Consistency in a Unified Distributed Key-Value Store}
+\newcommand{\memberA}{Prayush Adhikari (PUR079BCT055)}
+\newcommand{\memberB}{Rajesh Thapa (PUR079BCT059)}
+\newcommand{\memberC}{Riva Koirala (PUR079BCT062)}
+\newcommand{\memberD}{Sagar Mainali (PUR079BCT069)}
+% VERIFY the three names below with the department before printing.
+\newcommand{\supervisorname}{Asst.\ Prof.\ Pukar Karki}
+\newcommand{\hodname}{Asst.\ Prof.\ Pravin Sangroula}
+\newcommand{\externalname}{} % fill in after the defence
+\newcommand{\submissiondate}{October 2026}
+
+%----------------------------------------------------------------------
+%  PACKAGES
+%----------------------------------------------------------------------
+\usepackage[numbers,sort&compress]{natbib}
+\usepackage[utf8]{inputenc}
+\usepackage[T1]{fontenc}
+\usepackage{amsmath,amsfonts,amssymb}
+\usepackage{graphicx}
+\usepackage{float}
+\usepackage{placeins}
+\usepackage{url}
+\usepackage{caption}
+\usepackage{subcaption}
+\usepackage{setspace}
+\usepackage{tocloft}
+\usepackage{enumitem}
+\usepackage{listings}
+\usepackage{xcolor}
+\usepackage{booktabs}
+\usepackage{array}
+\usepackage{multirow}
+\newcolumntype{L}[1]{>{\raggedright\arraybackslash}p{#1}}
+\usepackage{tikz}
+\usetikzlibrary{arrows.meta,positioning,calc,fit,shapes.geometric,backgrounds}
+\usepackage{pgfgantt}
+
+%----------------------------------------------------------------------
+%  FONTS, MARGINS, LINE SPACING (department format)
+%----------------------------------------------------------------------
+\usepackage{mathptmx}
+\usepackage{microtype}
+\setlength{\emergencystretch}{2em}
+\usepackage[left=3.81cm,right=2.54cm,top=2.54cm,bottom=2.54cm,a4paper]{geometry}
+\setlength{\parindent}{0pt}
+\setstretch{1.5}
+\usepackage{parskip}
+\setlength{\parskip}{6pt}
+\captionsetup{font=small,labelfont=bf,skip=6pt}
+\setlength{\tabcolsep}{5pt}
+
+%----------------------------------------------------------------------
+%  HEADINGS
+%----------------------------------------------------------------------
+\usepackage{titlesec}
+\titlespacing{\chapter}{0pt}{-24pt}{12pt}
+\titlespacing{\section}{0pt}{14pt}{8pt}
+\titlespacing{\subsection}{0pt}{12pt}{6pt}
+\titlespacing{\subsubsection}{0pt}{10pt}{4pt}
+\titleformat{\chapter}[display]{\centering\fontsize{14pt}{12pt}\bfseries}{\MakeUppercase{\chaptertitlename\ \thechapter}}{12pt}{}
+\titleformat{\section}{\fontsize{12pt}{16pt}\bfseries\raggedright}{\thesection}{0.5em}{}
+\titleformat{\subsection}{\fontsize{12pt}{16pt}\bfseries\raggedright}{\thesubsection}{0.5em}{}
+\titleformat{\subsubsection}{\fontsize{12pt}{16pt}\bfseries\raggedright}{\thesubsubsection}{0.5em}{}
+
+%----------------------------------------------------------------------
+%  TABLE OF CONTENTS, LIST OF FIGURES, LIST OF TABLES
+%----------------------------------------------------------------------
+\renewcommand{\cftbeforetoctitleskip}{-18pt}
+\renewcommand{\cftaftertoctitleskip}{12pt}
+\renewcommand{\cftbeforechapskip}{8pt}
+\renewcommand{\cftbeforesecskip}{4pt}
+\renewcommand{\cftbeforesubsecskip}{2pt}
+\renewcommand{\contentsname}{\hfill\fontsize{14}{16}\bfseries TABLE OF CONTENTS\hfill}
+\renewcommand{\cftbeforeloftitleskip}{-18pt}
+\renewcommand{\cftafterloftitleskip}{12pt}
+\renewcommand{\cftbeforefigskip}{6pt}
+\renewcommand{\listfigurename}{\hfill\fontsize{14}{16}\bfseries LIST OF FIGURES\hfill}
+\renewcommand{\cftfigpresnum}{\figurename\ }
+\renewcommand{\cftfigaftersnum}{:}
+\setlength{\cftfignumwidth}{5.6em}
+\renewcommand{\cftbeforelottitleskip}{-18pt}
+\renewcommand{\cftafterlottitleskip}{12pt}
+\renewcommand{\cftbeforetabskip}{6pt}
+\renewcommand{\listtablename}{\hfill\fontsize{14}{16}\bfseries LIST OF TABLES\hfill}
+\renewcommand{\cfttabpresnum}{Table\ }
+\renewcommand{\cfttabaftersnum}{:}
+\setlength{\cfttabnumwidth}{5.0em}
+
+%----------------------------------------------------------------------
+%  CODE LISTINGS (Go)
+%----------------------------------------------------------------------
+\definecolor{codegray}{gray}{0.45}
+\definecolor{codebg}{gray}{0.96}
+\lstdefinelanguage{Go}{
+  morekeywords={break,case,chan,const,continue,default,defer,else,fallthrough,for,func,go,goto,if,
+    import,interface,map,package,range,return,select,struct,switch,type,var,true,false,nil,
+    bool,int,int32,int64,uint32,uint64,string,byte,error},
+  sensitive=true,
+  morecomment=[l]{//},
+  morestring=[b]",
+  morestring=[b]`}
+\lstset{language=Go,basicstyle=\ttfamily\footnotesize,keywordstyle=\bfseries,
+  commentstyle=\color{codegray}\itshape,backgroundcolor=\color{codebg},frame=single,
+  rulecolor=\color{gray!40},numbers=left,numberstyle=\tiny\color{codegray},
+  breaklines=true,showstringspaces=false,tabsize=4,xleftmargin=1.5em,framexleftmargin=1.2em,
+  aboveskip=8pt,belowskip=8pt,captionpos=t}
+\renewcommand{\lstlistingname}{Listing}
+
+%----------------------------------------------------------------------
+%  SHORTCUTS
+%----------------------------------------------------------------------
+\newcommand{\sys}{TriConsist}
+\newcommand{\pkg}[1]{\texttt{#1}}
+
+\usepackage[hidelinks,hypertexnames=false]{hyperref}
+
+%======================================================================
+\begin{document}
+
+\input{CoverPage}
+\input{TitlePage}
+\input{Recommendation}
+\input{Acknowledgement}
+\input{Abstract}
+
+{\tableofcontents}\clearpage
+\listoffigures\addcontentsline{toc}{chapter}{LIST OF FIGURES}\clearpage
+\listoftables\addcontentsline{toc}{chapter}{LIST OF TABLES}\clearpage
+\input{ListofAbbreviations}
+
+\input{Introduction}
+\input{RelatedTheory}
+\input{LiteratureReview}
+\input{Methodology}
+\input{Implementation}
+\input{Results}
+\input{Conclusion}
+\clearpage\input{References} % \input (not \include) so BibTeX data lands in main.aux
+\input{Appendix}
+
+\end{document}

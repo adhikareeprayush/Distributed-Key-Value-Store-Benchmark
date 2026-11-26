@@ -1,0 +1,15 @@
+name: e3_causal_cost
+description: >
+  RQ2/H2. Where causal consistency's cost comes from: metadata, buffering delay
+  under symmetric vs asymmetric links, and client waits when sessions migrate.
+repetitions: 5
+defaults:
+  threads: 32
+  warmup: 3s
+  duration: 15s
+  delay: 10ms
+factors:
+  mode: [eventual, causal]
+  topology: [uniform, asym3, asym6, geo3]
+  workload: [bench/workloads/workload_b.yaml, bench/workloads/workload_a.yaml, bench/workloads/workload_write_heavy.yaml]
+  affinity: [sticky, random]

@@ -1,0 +1,343 @@
+\chapter{RESULTS AND DISCUSSION}
+\label{ch:results}
+
+This chapter presents the results of the eight experiments of Table~\ref{tab:experiments}. All tables
+of results were generated directly from the recorded data by the analysis scripts, so every number can
+be traced to the raw results (Appendix~A).
+
+\section{Campaign Overview and Data Quality}
+
+The 1{,}170 runs were executed on 6~October~2026: E1--E7 (1{,}080 runs) from 00:50 to 06:34 and E8
+(90 runs) from 09:11 to 09:42, with every replica pinned to its own core and the processor frequency
+governor set to \emph{performance}. One run of E1 failed to start because a replica's port collided
+with a temporary port of another connection; it was repeated after the runner's ports were moved out of
+that range, so the data set is complete. Confidence intervals are narrow---typically within 1--2\% of
+the mean---so five repetitions per configuration were sufficient. Porcupine reached a verdict for every
+key it checked; no check timed out.
+
+\section{Latency and Throughput versus Network Delay (RQ1)}
+
+Experiment E2 increased the one-way delay between replicas from 0 to 50~ms with 32 clients.
+Figure~\ref{fig:delay} and Table~\ref{tab:delaylat} show the median latency of reads and writes.
+
+\begin{figure}[!htbp]
+\centering
+\includegraphics[width=\textwidth]{Graphics/results/fig05_latency_vs_delay.pdf}
+\caption{Median read and write latency and throughput versus one-way delay, Workload~A; dotted lines show the ABD model ($2d$ for reads, $4d$ for writes)}
+\label{fig:delay}
+\end{figure}
+
+\input{tables/tab_delay_latency}
+
+Eventual and causal latency is independent of the delay: reads and writes take 0.60--0.67~ms whether
+the replicas are on a local network or 50~ms apart, because both modes answer from the local replica and
+replicate in the background. Strong latency grows linearly. Table~\ref{tab:slopes} fits a line through
+the 30 runs of each mode: strong reads grow by 1.995~ms and writes by 3.996~ms per millisecond of
+one-way delay, with $R^2 = 1.000$. These are exactly one and two round trips, as the ABD model predicts.
+The intercepts (1.66 and 3.08~ms) are the cost of processing and queueing the quorum messages with 32
+clients on a local network.
+
+\input{tables/tab_slopes}
+
+Throughput follows from latency (Table~\ref{tab:delaytput}). With closed-loop clients, throughput is the
+number of clients divided by the mean latency (Little's law): at 50~ms, 32 clients and a mean strong
+latency of about 152~ms give about 210 operations per second, and 209 were measured. Strong throughput on
+Workload~A falls from 11{,}992 to 209~ops/s as the delay grows, while eventual and causal sustain about
+50{,}000 and 46{,}500~ops/s at every delay. On the read-only Workload~C strong consistency loses less,
+because a read needs one round trip rather than two.
+
+\input{tables/tab_delay_tput}
+
+\textbf{H1 is supported}: eventual and causal latency does not depend on inter-replica delay, and strong
+reads and writes cost one and two round trips.
+
+\section{Throughput versus Latency under Load}
+
+Experiment E1 increased the number of clients from 1 to 64. Figure~\ref{fig:tputlat} plots throughput
+against 99th-percentile latency; each line moves to the right as clients are added, and bends upwards
+when the replicas saturate. Table~\ref{tab:peak} gives the values at 64 clients.
+
+\begin{figure}[!htbp]
+\centering
+\includegraphics[width=\textwidth]{Graphics/results/fig03_throughput_latency.pdf}
+\caption{Throughput versus p99 latency (log--log) as clients increase from 1 to 64 (left to right along each line)}
+\label{fig:tputlat}
+\end{figure}
+
+\input{tables/tab_peak}
+
+On a local network, eventual consistency reaches 63{,}594~ops/s on Workload~A, causal consistency
+58{,}827 and strong consistency 12{,}817, with p99 latencies of 2.27, 2.44 and 9.27~ms. Strong consistency
+saturates first because every operation involves two or three replicas. At 10~ms delay the eventual and
+causal curves barely move, while strong consistency's p99 latency rises to 45~ms on Workload~A and 85~ms
+on Workload~F, where a read-modify-write performs a quorum read and a quorum write.
+
+\section{Cost per Operation}
+
+Table~\ref{tab:cost} and Figure~\ref{fig:cost} break the cost of each operation down into processor time,
+messages and bytes. Causal consistency adds 11\% CPU per operation over eventual consistency
+(115.7 versus 104.5~$\mu$s on a local network) and 32\% more bytes (176 versus 133), the latter because
+each update carries a dependency vector with one entry per replica (3.0 entries for three replicas). It
+sends slightly \emph{fewer} messages, because updates are batched in the same way. Strong consistency
+spends 4.6 times as much CPU as eventual consistency and sends five times as many messages (3.01 versus
+0.60 per operation), but each message is small.
+
+\input{tables/tab_cost}
+
+\begin{figure}[!htbp]
+\centering
+\includegraphics[width=\textwidth]{Graphics/results/fig09_cost_per_op.pdf}
+\caption{CPU time, inter-replica messages and bytes per client operation, Workload~A}
+\label{fig:cost}
+\end{figure}
+
+Table~\ref{tab:ratios} tests the throughput differences statistically. Eventual consistency is 7.4\%
+faster than causal consistency on Workload~A (ratio 1.074, 95\% CI [1.060, 1.089]) and 3.1\% faster on
+Workload~C; strong consistency is 4.3 times slower than eventual consistency on a local network, 51 times
+at 10~ms and 241 times at 50~ms. All 36 pairwise comparisons are significant after Holm correction.
+
+\input{tables/tab_ratios}
+
+\section{Where Causal Consistency's Cost Comes From (RQ2)}
+
+Experiment E3 compared eventual and causal consistency on four topologies, with sticky clients and with
+clients that pick a random replica for every operation (Table~\ref{tab:causalcost}, Figures
+\ref{fig:causalcost} and~\ref{fig:visibility}).
+
+\input{tables/tab_causalcost}
+
+\begin{figure}[!htbp]
+\centering
+\includegraphics[width=\textwidth]{Graphics/results/fig08_causal_cost.pdf}
+\caption{Causal consistency's costs by topology: p99 update visibility (sticky clients), share of updates held in the causal buffer, and p99 wait of clients that move between replicas}
+\label{fig:causalcost}
+\end{figure}
+
+\begin{figure}[!htbp]
+\centering
+\includegraphics[width=\textwidth]{Graphics/results/fig07_visibility_cdf.pdf}
+\caption{Distribution of update visibility latency for eventual and causal consistency on three topologies (sticky clients, Workload~A)}
+\label{fig:visibility}
+\end{figure}
+
+\textbf{With sticky clients, causal consistency is almost free---except on one kind of topology.} Its
+throughput stays at about 46{,}200~ops/s on every topology, within 8\% of eventual consistency. On the
+uniform topology and on geo3 no update waits in the causal buffer and update visibility is identical to
+eventual consistency's, even though geo3's delays (34--62~ms) are much larger. On asym3 and asym6, where
+one link is three or six times slower than the others, 28--34\% of updates wait for a dependency and the
+median visibility rises from 10.5~ms to 14.2 and 44.2~ms. The visibility distributions in
+Figure~\ref{fig:visibility} show the same picture: identical curves on uniform and geo3, and a large shift
+on asym6. The difference between geo3 and the asymmetric topologies is not the size of the delays but the
+triangle inequality (Section~\ref{sec:theory-triangle}): only the asymmetric topologies let a dependent
+update travel round the slow link faster than its cause. Experiment E8 tests this explanation directly
+(Section~\ref{sec:e8}).
+
+\textbf{When clients move between replicas, causal consistency becomes expensive.} A client that switches
+replica must wait until the new replica has applied everything the client has already seen. The p99 wait
+is close to the slowest link's delay (11.0, 30.9, 60.9 and 63.0~ms on the four topologies), and throughput
+falls from about 46{,}000 to 7{,}320, 3{,}694, 1{,}857 and 1{,}670~ops/s. This is the cost of preserving
+read-your-writes and monotonic reads for moving clients, in line with the observation that causal
+consistency requires sticky clients to remain highly available~\cite{bailis2013hat}. Eventual consistency
+does not wait and keeps its throughput, but it pays in anomalies: between 14{,}078 and 112{,}869 causal
+violations per configuration with moving clients.
+
+\textbf{H2 is supported and refined}: with sticky clients the cost of causal consistency is a few percent
+of throughput plus dependency metadata; buffering appears only on triangle-inequality-violating topologies;
+and the dominant cost is waiting when clients move.
+
+\section{The Triangle-Inequality Threshold}
+\label{sec:e8}
+
+Experiment E8 slowed the link between replicas 1 and 3 to $k$ times the other two links (10~ms), with
+sticky clients. By Equation~\ref{eq:triangle}, updates can overtake their causes only when
+$k \cdot 10 > 10 + \tau + 10$, that is, for $k$ slightly above 2. Figure~\ref{fig:triangle} and
+Table~\ref{tab:triangle} show the result.
+
+\begin{figure}[!htbp]
+\centering
+\includegraphics[width=\textwidth]{Graphics/results/fig15_triangle_sweep.pdf}
+\caption{Causal buffering, update visibility and eventual-mode causal violations as one link slows down; the dotted line marks $k = 2$, beyond which the triangle inequality is violated}
+\label{fig:triangle}
+\end{figure}
+
+\input{tables/tab_triangle}
+
+The threshold is sharp and falls exactly where the theory places it. Every one of the 20 causal runs with
+$k \leq 2$ buffered at most 0.018\% of updates, and every one of the 25 runs with $k > 2$ buffered at least
+1.08\%: the share jumps a hundredfold between $k = 2$ and $k = 2.25$, rises to 28\% at $k = 3$, and levels
+off at about 34\% when every update that can depend on the slow link does. Causal visibility starts to grow
+once updates wait, while eventual visibility stays at 10.6~ms. Eventual consistency produced causal
+violations in none of the 20 runs with $k \leq 2$ and in 14 of the 25 runs with $k > 2$ (Fisher's exact
+test, $p = 3.9 \times 10^{-5}$), and their number grows with the size of the violation: about 3 per run at
+$k = 3$, 52 at $k = 4$ and 1{,}192 at $k = 6$. Anomalies appear later than buffering (from $k = 3$) because
+a client can observe one only if it reads the overtaking update and then the stale key within a window of
+$(k - 2) \cdot 10~\text{ms} - \tau$, which is only a few milliseconds just above the threshold. Causal mode
+produced no violations in any of its 45 runs. The tiny residue at $k = 2$ (0.01\%) reflects small timing
+variations of about 0.2~ms per hop in the emulator, which can break a triangle that holds with exact
+equality.
+
+The mechanism is the triangle-inequality property known from causal message
+delivery~\cite{mattern1995nonblocking} and implicit in Saturn's analysis~\cite{bravo2017saturn}; the
+contribution here is to state it for causally consistent key-value stores and to measure it. It also
+explains when the ``naturally consistent order'' exploited by optimistic causal
+designs~\cite{spirovska2017pocc} holds. Since 28--57\% of node pairs in measured cloud latency data violate
+the triangle inequality~\cite{xu2026performant}, the condition is likely to matter in real deployments.
+
+\section{Anomalies Observed in Each Mode (RQ3)}
+
+Experiment E4 recorded and checked the histories of 180 runs designed to expose anomalies: two topologies
+that satisfy the triangle inequality and one that does not, sticky and moving clients, and the
+read-then-write Workload~F. Figure~\ref{fig:anomalies} and Table~\ref{tab:anomalies} summarise the
+findings.
+
+\begin{figure}[!htbp]
+\centering
+\includegraphics[width=\textwidth]{Graphics/results/fig10_anomaly_matrix.pdf}
+\caption{Anomaly matrix: mean rates per mode and client behaviour over the E4 runs (0 means never observed)}
+\label{fig:anomalies}
+\end{figure}
+
+\input{tables/tab_anomalies}
+
+Each mode delivered exactly its guarantee:
+
+\begin{itemize}[leftmargin=1.4em]
+\item \textbf{Strong:} all 60 histories were linearizable, with no stale read, no causal and no session
+violation.
+\item \textbf{Causal:} no causal and no session violation in any of the 60 runs, including runs with moving
+clients and on the asymmetric topology; but 10--35\% of reads were stale with sticky clients---causal
+consistency does not promise recency, and the longer the delays, the staler the reads. With moving clients
+only 1.6--1.9\% of reads were stale, because a client that waits for its causal past usually also receives
+recent writes.
+\item \textbf{Eventual:} 479{,}204 causal violations and 178{,}670 session violations in 60 runs. With sticky
+clients, causal violations occurred only on the triangle-inequality-violating topology (in all 10 runs,
+against none of the 20 runs on the other two topologies; Fisher's exact test, $p = 3.3 \times 10^{-8}$), and
+session violations did not occur, because a sticky client always reads from the replica that applied its
+own writes.
+\end{itemize}
+
+Across \emph{all} experiments, the 680 causal and strong runs contained no causal and no session violation,
+none of the 280 strong runs served a stale read, and all 65 strong histories checked with Porcupine (in E4
+and E5) were linearizable. Figure~\ref{fig:staleness} shows how stale the stale reads were.
+
+\begin{figure}[!htbp]
+\centering
+\includegraphics[width=0.6\textwidth]{Graphics/results/fig11_staleness_cdf.pdf}
+\caption{Distribution of t-staleness (how long a newer version had been complete) for stale reads, E4}
+\label{fig:staleness}
+\end{figure}
+
+\textbf{H3 is supported.}
+
+\section{Behaviour during a Network Partition (RQ4)}
+
+Experiment E5 isolated replica~3 from the other two between the 10th and 20th second of a 30-second run.
+Figure~\ref{fig:partition} shows the throughput of the clients of each side, and Table~\ref{tab:partition}
+summarises the five runs per mode.
+
+\begin{figure}[!htbp]
+\centering
+\includegraphics[width=\textwidth]{Graphics/results/fig12_partition_timeline.pdf}
+\caption{Successful operations per second for clients of the majority side and of the isolated replica (mean of 5 runs; shaded: partition)}
+\label{fig:partition}
+\end{figure}
+
+\input{tables/tab_partition}
+
+The results illustrate the CAP theorem~\cite{gilbert2002brewer}. Under strong consistency the clients of
+the isolated replica completed no operation during the partition---each request timed out, 500 in
+total---while the majority side continued at full rate, and every history remained linearizable. Under
+eventual and causal consistency both sides stayed available; throughput even rose by 10--32\%, because the
+replicas had no replication work to do. After the heal the queued updates were delivered and throughput
+returned to normal within 0.7--1.7~s, causal histories remained free of causal violations, and all
+replicas converged. \textbf{H4 is supported.}
+
+\section{Cluster Size and Key Skew (RQ5)}
+
+\begin{figure}[!htbp]
+\centering
+\includegraphics[width=\textwidth]{Graphics/results/fig13_cluster_size.pdf}
+\caption{Effect of growing the cluster from three to five replicas}
+\label{fig:size}
+\end{figure}
+
+\input{tables/tab_size}
+
+Growing the cluster from three to five replicas (E6, Figure~\ref{fig:size}, Table~\ref{tab:size}) doubles
+the messages per operation in every mode, because there are twice as many peers. Eventual and causal
+throughput is unaffected because replication is batched and asynchronous. Strong consistency loses 23\% of
+its throughput on a local network (12{,}023 to 9{,}299~ops/s) and its write latency rises from 2.91 to
+3.77~ms, because each phase now waits for two peers instead of one; with 10~ms delays, however, its latency
+is unchanged (42.91 versus 43.12~ms) since all peers are equally distant and the majority is still one round
+trip away. \textbf{H5 is partly supported}: the message cost grows as predicted, but the latency cost depends
+on the topology.
+
+\input{tables/tab_skew}
+
+Key skew (E7, Table~\ref{tab:skew}, Figure~\ref{fig:skew}) hardly affects throughput. It does affect
+consistency-related effects: with YCSB's default skew ($\theta = 0.99$) the share of stale reads rises from
+about 14\% to about 20\% in eventual and causal mode, because popular keys are written more often, and
+strong consistency's share of reads needing a write-back rises from 0.59\% to 1.85\%. \textbf{H6 is
+supported, with a weak effect.}
+
+\begin{figure}[!htbp]
+\centering
+\includegraphics[width=\textwidth]{Graphics/results/fig14_skew.pdf}
+\caption{Sensitivity to key skew (Workload~A, 10~ms)}
+\label{fig:skew}
+\end{figure}
+
+\section{Summary of Hypotheses}
+
+\begin{table}[!htbp]
+\centering
+\footnotesize
+\caption{Hypotheses and outcomes}
+\label{tab:hyp}
+\begin{tabular}{@{}L{0.7cm}L{8.8cm}L{4.2cm}@{}}
+\toprule
+& Evidence & Outcome \\
+\midrule
+H1 & strong read/write slopes 1.995 and 3.996 ms per ms of delay ($R^2 = 1.000$); eventual and causal flat at 0.60--0.67~ms & supported \\
+H2 & causal costs 3--7\% throughput, +11\% CPU, +32\% bytes with sticky clients; buffering only when the triangle inequality is violated (sharp threshold at $k = 2$); 6--28$\times$ throughput loss when clients move & supported and refined \\
+H3 & 680 causal/strong runs without causal or session violations; 65/65 strong histories linearizable; eventual: 479{,}204 causal and 178{,}670 session violations & supported \\
+H4 & strong: isolated side 0\% available, majority 101\%; eventual/causal available on both sides, recovery 0.7--1.7~s & supported \\
+H5 & strong message cost doubles at five replicas; latency cost only on a local network & partly supported \\
+H6 & stale reads 14\%$\rightarrow$20\%, write-backs 0.6\%$\rightarrow$1.9\% under skew; throughput unchanged & supported (weak effect) \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\section{Comparison with the Mid-Term Results}
+
+The mid-term report measured 4{,}000--7{,}000~ops/s in every mode, small differences between modes, and
+strong consistency slightly faster than causal consistency. The audit (Section~\ref{sec:audit}) explains
+all three: a single client thread made throughput the inverse of one client's latency; the ``strong'' mode
+did not perform quorum reads; and the ``causal'' mode maintained an unbounded dependency list shared by all
+clients. With correct protocols and a representative load, the differences are large and in the expected
+order---eventual, then causal within a few percent, then strong four to over two hundred times slower---and
+the history checks confirm that each mode now provides the guarantee its name promises.
+
+\section{Threats to Validity}
+\label{sec:threats}
+
+\begin{itemize}[leftmargin=1.4em]
+\item \textbf{Single machine.} All replicas share one processor package and memory system. Pinning each
+replica to its own core prevents competition for cores but not for caches and memory bandwidth; all modes
+are affected alike.
+\item \textbf{Emulated network.} The emulator models delay and jitter but not packet loss or bandwidth
+limits, and adds about 0.2~ms per hop. Absolute wide-area numbers should therefore not be read as
+measurements of a real wide-area deployment; the relative behaviour and the latency model are the
+results. Validation on separate machines and cloud regions is future work.
+\item \textbf{Shared physical clock.} Update visibility is computed from timestamps taken on different
+replicas, which is valid only because all replicas read the same physical clock.
+\item \textbf{Scope.} The store is in memory, fully replicated and has at most five replicas; the causal
+protocol is a dependency-vector protocol. Results for sharded stores or for protocols based on global
+stable time may differ.
+\item \textbf{Closed-loop clients.} Closed-loop clients slow down when the system does, which understates
+tail latency beyond saturation; the full throughput--latency curves are therefore reported.
+\item \textbf{Capped histories.} Very fast runs were checked on their first 400{,}000 operations; this can
+only undercount anomalies, never create them.
+\item \textbf{Triangle condition.} The condition assumes fixed delays and sticky clients; with jitter, near-equal
+triangles can occasionally be violated, as the residue at $k = 2$ shows.
+\end{itemize}

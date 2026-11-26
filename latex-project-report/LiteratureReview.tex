@@ -1,0 +1,123 @@
+\chapter{LITERATURE REVIEW}
+\label{ch:lit}
+
+This chapter reviews the work this project builds on and positions it. It is organised around four
+questions: how causal consistency is implemented, how consistency levels have been compared, how
+network topology and client behaviour affect causal consistency, and how consistency is verified.
+
+\section{Implementing Causal Consistency}
+
+Lloyd et al.\ introduced COPS~\cite{lloyd2011cops}, a geo-replicated key-value store that provides
+causal consistency with convergence (causal+). Each written value carries the key versions it depends
+on, and a remote data centre makes the value visible only after checking that those dependencies are
+present locally. COPS showed that causal consistency is practical at scale; its explicit, per-key
+dependency lists, however, grow with the number of values a client has read, which later systems
+sought to compress.
+
+Cure~\cite{akkoorath2016cure} provides transactional causal consistency using a vector with one entry
+per data centre: a remote update becomes visible once the local data centre has received everything the
+vector names. The Cure evaluation compared its protocol with eventual consistency and other causal
+designs implemented in the same system. Roohitavaf et al.'s CausalSpartan~\cite{roohitavaf2017causalspartan}
+builds causal consistency on Hybrid Logical Clocks~\cite{kulkarni2014logical} instead of synchronized
+physical clocks, which makes the protocol robust to clock skew. The causal mode of this project follows
+this line: HLC timestamps, one dependency entry per replica, and a delivery buffer that holds updates
+until their dependencies are applied (Section~\ref{sec:theory-causal}).
+
+\section{Comparing Consistency Levels}
+
+\textbf{Several levels over one replication scheme.} Pileus~\cite{terry2013pileus} lets applications
+choose among strong, causal, bounded-staleness, read-my-writes, monotonic and eventual reads through
+consistency-based service level agreements. All levels are served by one primary-backup replication
+scheme; they differ in which replica may answer a read, and the evaluation reports read latency per
+level under a YCSB workload. Quelea~\cite{sivaramakrishnan2015quelea} lets programmers declare the
+consistency each operation needs and enforces eventual, causal and strong contracts in a layer above
+Cassandra; its evaluation reports, for example, 162\% higher latency and 52\% lower throughput for
+strong than for eventual operations at 512 clients. These systems show that comparing levels on one
+platform is valuable. They do not, however, compare \emph{distinct} replication protocols---a quorum
+protocol against a causal-delivery protocol against asynchronous replication---and neither checks
+from the observed histories which guarantee was delivered.
+
+\textbf{Two tiers in one codebase.} DKVF~\cite{roohitavaf2018dkvf} is a Java framework in which protocol
+designers write only the consistency logic; its authors implemented and benchmarked eventual
+consistency alongside three causal protocols (COPS, GentleRain and CausalSpartan), with no strong
+mode. Jiang et al.'s TCCStore~\cite{jiang2023tunable} implements eventual consistency, individual session
+guarantees and causal consistency in one store and reports that, under 25\% remote traffic, causal
+consistency required up to 40\% higher latency and 23\% lower throughput than its tuned session
+guarantees. UniStore~\cite{bravo2021unistore} combines causal and strongly consistent transactions in
+one fault-tolerant system and compares the two, without an eventual tier. Each of these isolates the
+protocol by sharing a codebase, but covers only two neighbouring tiers.
+
+\textbf{Benchmarks across engines and frameworks.} Ferreira et al.~\cite{ferreira2025benchmarking} used
+YCSB to compare weak and strong consistency settings within Cassandra, MongoDB and Redis in a
+multi-region cloud deployment, reporting, for instance, that Cassandra's throughput falls by up to 95\%
+under strong consistency. Because each engine offers its own, non-equivalent set of levels, the study
+cannot place a causal protocol between eventual and strong on a common implementation. Paxi
+by Ailijiang et al.~\cite{ailijiang2019paxi} is a Go framework for comparing strongly consistent
+replication protocols (Paxos variants, among others); it checks linearizability at the end of each
+benchmark, but implements no causal protocol.
+
+\section{Network Topology, Client Mobility and Causal Visibility}
+
+How long a causal update waits depends on the network and on the clients. Mattern and
+F\"unfrocken~\cite{mattern1995nonblocking}, studying causal \emph{message delivery}, described computations in
+which direct communication between two processes is always faster than indirect communication
+through others---a ``triangle inequality'' under which causal order is preserved without delaying
+messages. Saturn~\cite{bravo2017saturn} defines the optimal time at which an update can become visible
+at a remote data centre in terms of the paths taken by its dependencies, and supports clients that
+migrate between data centres. Spirovska et al.'s optimistic causal consistency (POCC)~\cite{spirovska2017pocc}
+observes that replication usually delivers an update's dependencies before the update itself, so
+servers rarely need to wait, and designs a protocol that exploits this. None of these works states or
+measures, for a causally consistent key-value store, \emph{when} the dependency wait occurs; Experiment
+E8 does so (Section~\ref{sec:theory-triangle}). Such conditions matter in practice: Xu et
+al.~\cite{xu2026performant} report that 28--57\% of node pairs in measured cloud latency data violate
+the triangle inequality.
+
+Bailis et al.'s analysis of highly available transactions~\cite{bailis2013hat} shows that read-your-writes,
+and therefore causal consistency, can be guaranteed with high availability only if clients are
+\emph{sticky}---that is, keep talking to the same replica. This qualitative result predicts that
+moving clients between replicas is expensive for causal consistency; Experiment E3 quantifies the
+cost against both eventual and strong consistency on one stack.
+
+\section{Verifying Consistency}
+
+Bouajjani et al.~\cite{bouajjani2017verifying} showed that, for histories in which every written value is
+unique, causal consistency can be checked in polynomial time by searching for a small set of bad
+patterns; this project implements that check. Porcupine~\cite{athalye2017porcupine} is a widely used
+linearizability checker written in Go, which this project uses for strong mode. Probabilistically
+Bounded Staleness~\cite{bailis2012pbs} provides the staleness measures (k- and t-staleness) used to
+quantify how out of date the weaker modes' reads are. Hoefler and Belli~\cite{hoefler2015scientific}
+give rules for reporting performance results---repetitions, confidence intervals and appropriate
+statistical tests---which the analysis in Chapter~6 follows.
+
+\section{Summary and Research Gap}
+
+Table~\ref{tab:litcompare} summarises the closest work. Prior systems either expose several
+consistency levels over one replication scheme (Pileus, Quelea), compare two neighbouring tiers in one
+codebase (DKVF, Cure, TCCStore, UniStore), compare levels across different engines (Ferreira et al.),
+or check linearizability without a causal protocol (Paxi). To our knowledge, no study benchmarks
+distinct eventual, causal-delivery and quorum-linearizable protocols over a shared stack while
+verifying every run against each consistency model; and the condition that decides when causal
+key-value stores must wait for dependencies has not been stated and measured. This project addresses
+both gaps.
+
+\begin{table}[!htbp]
+\centering
+\footnotesize
+\caption{Closest related work compared with this project}
+\label{tab:litcompare}
+\begin{tabular}{@{}L{3.2cm}L{3.1cm}L{2.2cm}L{2.0cm}L{2.5cm}@{}}
+\toprule
+Work & Levels compared & Shared implementation & Distinct protocols & Checks delivered guarantee \\
+\midrule
+Pileus~\cite{terry2013pileus} & strong, causal, eventual + 3 more & yes & no (one scheme) & no \\
+Quelea~\cite{sivaramakrishnan2015quelea} & eventual, causal, strong & yes (layer on Cassandra) & no & no \\
+DKVF~\cite{roohitavaf2018dkvf} & eventual, 3 causal protocols & yes & yes & no \\
+Cure~\cite{akkoorath2016cure} & eventual, causal variants & yes & yes & no \\
+TCCStore~\cite{jiang2023tunable} & eventual, session, causal & yes & yes & no \\
+UniStore~\cite{bravo2021unistore} & causal, strong & yes & yes & no \\
+Ferreira et al.~\cite{ferreira2025benchmarking} & weak vs.\ strong per engine & no (3 engines) & -- & no \\
+Paxi~\cite{ailijiang2019paxi} & strong protocols & yes & yes & linearizability only \\
+\textbf{This project} & \textbf{eventual, causal, strong} & \textbf{yes} & \textbf{yes} & \textbf{all three models, every run} \\
+\bottomrule
+\end{tabular}
+\end{table}

@@ -1,0 +1,370 @@
+\chapter{METHODOLOGY}
+\label{ch:method}
+
+\section{Development Methodology}
+
+The project followed an iterative prototyping methodology (Figure~\ref{fig:methodology}). Each
+iteration designed a component, implemented it, measured it, analysed the measurements and refined the
+design. The proposal and mid-term phases produced a working three-mode prototype. The final phase
+began with an \emph{audit} of that prototype---reading every protocol against its specification and
+writing tests designed to fail if a guarantee did not hold---which uncovered correctness defects
+(Section~\ref{sec:audit}). The system was then rebuilt so that every benchmark run is also a
+correctness test, and only then evaluated.
+
+\begin{figure}[!htbp]
+\centering
+\includegraphics[width=0.95\textwidth]{Graphics/methodology_cycle.png}
+\caption{Iterative prototyping cycle followed in each phase}
+\label{fig:methodology}
+\end{figure}
+
+\section{Requirement Analysis}
+
+\subsection{Functional Requirements}
+\begin{itemize}[leftmargin=1.4em]
+\item \textbf{Key-value operations.} Clients can \emph{put}, \emph{get} and \emph{delete} keys on a cluster of three or
+five replicas through one client interface.
+\item \textbf{Three selectable modes.} Each replica runs in eventual, causal or strong mode, chosen at
+start-up, without any change to the client interface.
+\item \textbf{Eventual mode.} Writes are applied locally and replicated asynchronously and reliably;
+conflicting writes are resolved by last-writer-wins.
+\item \textbf{Causal mode.} Clients carry a causal context; replicas apply remote updates only after
+their dependencies and make moving clients wait for their causal past.
+\item \textbf{Strong mode.} Reads and writes use majority quorums (ABD) and are linearizable.
+\item \textbf{Measurement and verification.} The system records per-operation latency, throughput,
+inter-replica traffic, CPU time, buffer behaviour and update visibility, and records every client
+operation so that the history can be checked.
+\item \textbf{Fault injection.} Experiments can delay links, add jitter and partition replicas while the
+system runs.
+\end{itemize}
+
+\subsection{Non-Functional Requirements}
+\begin{itemize}[leftmargin=1.4em]
+\item \textbf{Isolation of variables.} All modes share storage, transport, client library, benchmark
+driver and network emulation, so differences can be attributed to the protocol.
+\item \textbf{Verified correctness.} Every run's history is checked against all three models;
+negative controls (the weaker modes) must show the anomalies the stronger checks detect.
+\item \textbf{Reproducibility.} Every experiment is defined by a specification file and run by one
+command; results are frozen with checksums together with a snapshot of the source code.
+\item \textbf{Concurrency safety and testing.} Every package has unit tests, and integration tests run
+real clusters; the code passes the Go race detector.
+\end{itemize}
+
+\section{System Design}
+
+\subsection{Architecture}
+
+Each replica is an operating-system process (Figure~\ref{fig:architecture}). It exposes a client
+service (put, get, delete) and a replication service, and contains a hybrid logical clock, a sharded
+in-memory store, a protocol module selected by the mode, a causal delivery buffer (causal mode only),
+reliable per-peer outboxes, and an administrative HTTP endpoint used by the experiment runner to reset
+and read metrics, read the replica's state and inject partitions. Clients connect to replicas directly;
+connections \emph{between} replicas pass through an emulated network link.
+
+\begin{figure}[!htbp]
+\centering
+\resizebox{0.9\textwidth}{!}{%
+\begin{tikzpicture}[font=\scriptsize,>={Latex[length=2mm]},
+  comp/.style={draw,rounded corners=2pt,minimum height=0.8cm,align=center,fill=white,inner sep=3pt},
+  peer/.style={draw,rounded corners=3pt,minimum width=2.2cm,minimum height=1.0cm,align=center,fill=gray!10}]
+% replica internals
+\node[comp,minimum width=4.6cm] (api) at (0,3.25) {Client service (gRPC)\\[-1pt]\textit{Put / Get / Delete}};
+\node[comp,minimum width=3.1cm,fill=yellow!12] (proto) at (-0.75,2.0) {Protocol\\[-1pt]\textit{eventual $|$ causal $|$ strong}};
+\node[comp,minimum width=0.9cm] (hlc) at (1.9,2.0) {HLC};
+\node[comp,minimum width=1.5cm] (store) at (-1.3,0.75) {Store\\[-1pt]\textit{LWW}};
+\node[comp,minimum width=1.5cm,fill=orange!12] (buf) at (1.05,0.75) {Causal\\[-1pt]buffer};
+\node[comp,minimum width=2.1cm] (out) at (-1.3,-0.5) {Outboxes\\[-1pt]\textit{FIFO, resend}};
+\node[comp,minimum width=2.1cm] (rep) at (1.05,-0.5) {Replication\\[-1pt]service (gRPC)};
+\node[comp,minimum width=4.6cm,fill=gray!8] (adm) at (0,-1.75) {Admin HTTP: metrics, state, partitions};
+\begin{scope}[on background layer]
+\node[draw,thick,rounded corners=5pt,fill=blue!4,fit=(api)(proto)(hlc)(store)(buf)(out)(rep)(adm),inner sep=9pt] (box) {};
+\end{scope}
+\node[anchor=south west,font=\small\bfseries] at (box.north west) {Replica $i$};
+\draw[->] (api) -- (api |- proto.north);
+\draw[->] (proto) -- (hlc);
+\draw[->] (proto.south -| store) -- (store);
+\draw[->] (proto.south -| buf) -- (buf);
+\draw[->] (buf) -- (store);
+\draw[->] (rep) -- (buf);
+\draw[->] (proto.west) -- ++(-0.3,0) |- (out.west);
+% clients
+\node[draw,rounded corners=3pt,fill=green!10,minimum width=4.6cm,minimum height=0.8cm,align=center] (cl) at (0,5.15)
+  {Client sessions (benchmark driver)\\[-1pt]\textit{carry a causal context in causal mode}};
+\draw[->,thick] (cl) -- node[right,font=\scriptsize]{direct, no added delay} (api);
+% network and peers
+\node[draw,dashed,rounded corners=3pt,fill=red!5,align=center,minimum height=3.2cm,minimum width=1.7cm] (net) at (4.35,0.75)
+  {Emulated\\links\\[3pt]\scriptsize delay\\\scriptsize jitter\\\scriptsize partitions};
+\node[peer] (p2) at (6.75,1.75) {Replica $j$};
+\node[peer] (p3) at (6.75,-0.25) {Replica $k$};
+\draw[<->,thick] (box.east |- buf) -- (net.west |- buf);
+\draw[<->,thick] (net.east |- p2) -- (p2);
+\draw[<->,thick] (net.east |- p3) -- (p3);
+% runner
+\node[draw,rounded corners=3pt,fill=gray!15,minimum width=2.2cm,minimum height=0.8cm] (run) at (6.75,-1.75) {Experiment runner};
+\draw[->,dashed] (run) -- (box.east |- run);
+\end{tikzpicture}}
+\caption{Architecture of a \sys{} replica (one operating-system process per replica, pinned to its own core)}
+\label{fig:architecture}
+\end{figure}
+
+\subsection{Data Model and Client Interface}
+
+A stored value consists of its bytes, its \emph{version}---an HLC timestamp $(l, c)$ extended with the
+identifier of the replica that created it---and a tombstone flag for deletions. Versions are strictly
+totally ordered, and every write, local or replicated, is applied by last-writer-wins on versions.
+The client interface is identical in every mode: \texttt{Put(key, value)}, \texttt{Get(key)} and
+\texttt{Delete(key)}, each optionally carrying a list of dependency timestamps that only causal mode
+reads. The client library fills that list from the session's causal context, so application code does
+not change between modes.
+
+\subsection{The Three Protocols}
+
+Table~\ref{tab:protocols} summarises the three protocols and Figure~\ref{fig:flows} shows their message
+flows; Chapter~2 explains why each provides its guarantee.
+
+\begin{table}[!htbp]
+\centering
+\footnotesize
+\caption{The three replication protocols}
+\label{tab:protocols}
+\setlength{\tabcolsep}{4pt}
+\begin{tabular}{@{}L{1.6cm}L{4.1cm}L{3.0cm}L{2.5cm}L{1.9cm}@{}}
+\toprule
+Mode & Client write & Client read & Messages per write & Guarantee \\
+\midrule
+Eventual & apply locally, reply, stream update to every peer & local & 1 update per peer (batched) & eventual \\
+Causal & wait until local state covers client context; apply locally; stream update with dependency vector & wait for context; local & as eventual, plus $\leq N$ timestamps & causal+ \\
+Strong (ABD) & query majority for highest version; store larger version at majority & query majority; write back if replies disagree & 2 rounds to all peers & linearizable \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{figure}[!htbp]
+\centering
+\begin{tikzpicture}[font=\scriptsize,>={Latex[length=1.6mm]},
+  lab/.style={fill=white,inner sep=1pt}]
+\foreach \x/\t in {0/Eventual,4.6/Causal,9.2/Strong (ABD)} {
+  \node[font=\small\bfseries] at (\x+1.5,4.3) {\t};
+  \foreach \i/\n in {0/C,1/R1,2/R2,3/R3} {
+    \node at (\x+\i,3.85) {\n};
+    \draw[gray!70] (\x+\i,3.65) -- (\x+\i,0.75);
+  }
+}
+% eventual
+\draw[->,thick] (0,3.4) -- node[lab,above=1pt]{put} (1,3.2);
+\draw[->,thick] (1,2.95) -- node[lab,above=1pt]{ok} (0,2.75);
+\draw[->,blue!70!black] (1,2.55) -- (2,1.95);
+\draw[->,blue!70!black] (1,2.55) -- (3,1.55);
+\node[align=center] at (1.5,0.35) {replicate asynchronously;\\peers apply on arrival};
+% causal
+\draw[->,thick] (4.6,3.4) -- node[lab,above=1pt]{put + context} (5.6,3.2);
+\draw[->,thick] (5.6,2.95) -- node[lab,above=1pt]{ok} (4.6,2.75);
+\draw[->,orange!80!black] (5.6,2.55) -- (6.6,1.95);
+\draw[->,orange!80!black] (5.6,2.55) -- (7.6,1.55);
+\node[lab,text=orange!60!black] at (6.85,2.5) {+ deps};
+\draw[orange!80!black,fill=orange!25] (7.48,1.55) rectangle (7.72,1.0);
+\node[align=center] at (6.1,0.35) {R3 buffers the update until\\its dependencies are applied};
+% strong
+\draw[->,thick] (9.2,3.45) -- node[lab,above=1pt]{put} (10.2,3.3);
+\draw[->,green!45!black] (10.2,3.15) -- (11.2,2.9);
+\draw[->,green!45!black] (11.2,2.8) -- (10.2,2.55);
+\draw[->,green!45!black,dashed] (10.2,3.15) -- (12.2,2.75);
+\draw[->,green!45!black] (10.2,2.25) -- (11.2,2.0);
+\draw[->,green!45!black] (11.2,1.9) -- (10.2,1.65);
+\draw[->,green!45!black,dashed] (10.2,2.25) -- (12.2,1.85);
+\draw[->,thick] (10.2,1.4) -- node[lab,above=1pt]{ok} (9.2,1.25);
+\node[anchor=west,text=green!35!black] at (12.3,2.85) {phase 1: query};
+\node[anchor=west,text=green!35!black] at (12.3,1.95) {phase 2: store};
+\node[align=center] at (10.7,0.35) {returns at the first majority;\\R3 completes in the background};
+\end{tikzpicture}
+\caption{Message flow of a client write in each mode (C: client; R1--R3: replicas)}
+\label{fig:flows}
+\end{figure}
+
+\textbf{Reliable replication.} In eventual and causal mode each replica keeps one outbox per peer. Updates
+receive consecutive sequence numbers, are sent in batches over a single long-lived stream (which
+preserves FIFO order), and are kept until the peer acknowledges them. After a broken connection---for
+example, at the end of a partition---the outbox reconnects and retransmits from the last acknowledged
+update; the receiver discards duplicates by sequence number.
+
+\subsection{Network Emulation and Fault Injection}
+
+Every replica-to-replica connection passes through a user-space link emulator placed underneath gRPC.
+It delays every chunk of bytes in both directions by a configured one-way delay plus optional uniform
+jitter and delivers chunks in order, as TCP would; a request therefore costs one emulated round trip
+($2d$). Each link can be configured separately, which produces the topologies used in the experiments
+(Table~\ref{tab:topologies}), and blocking a link emulates a partition: bytes queue until the link is
+unblocked. Client connections are not delayed, modelling clients located next to their replica. The
+emulator adds about 0.2~ms per one-way hop (from timer wake-up latency; measured: a configured 2~ms
+one-way delay gives a 4.43~ms round trip). HTTP/2 flow-control windows on inter-replica connections are
+set to 4~MB per stream, as a wide-area deployment would configure them.
+
+\begin{table}[!htbp]
+\centering
+\small
+\caption{Network topologies (one-way delays between replicas)}
+\label{tab:topologies}
+\begin{tabular}{@{}lL{9.6cm}@{}}
+\toprule
+Topology & Delays \\
+\midrule
+uniform($d$) & every link $d$, with $d \in \{0, 1, 5, 10, 25, 50\}$~ms \\
+asym$k$ & link between replicas 1 and 3 is $k \cdot d$, the others $d$ (base $d = 10$~ms) \\
+geo3 & 34, 37 and 62~ms: unequal, wide-area-scale delays that satisfy the triangle inequality \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\section{Experimental Testbed}
+
+All experiments ran on the machine described in Table~\ref{tab:env}. Each replica runs as a separate
+process pinned to its own physical core, emulating one two-core machine per replica, so that replicas
+do not compete for processors with each other or with the load generator.
+
+\input{tables/tab_env}
+
+\section{Workloads}
+
+The benchmark driver implements YCSB's core workloads~\cite{cooper2010ycsb} (Table~\ref{tab:workloads})
+with 1{,}000 records of 100 bytes. Keys follow YCSB's scrambled Zipfian distribution with
+$\theta = 0.99$ (generated with the algorithm of Gray et al.~\cite{gray1994quickly}) unless stated
+otherwise. Each client is a closed loop: it issues one operation, waits for the reply and immediately
+issues the next. Clients are spread round-robin over the replicas and either stay on their replica
+(\emph{sticky}) or pick a random replica for every operation (\emph{random}, modelling a load balancer).
+Every written value embeds a unique identifier, so each read in the history identifies the write it
+observed.
+
+\begin{table}[!htbp]
+\centering
+\small
+\caption{Workloads}
+\label{tab:workloads}
+\begin{tabular}{@{}llL{1.5cm}L{5.6cm}@{}}
+\toprule
+Name & Operation mix & Keys & Purpose \\
+\midrule
+A & 50\% read, 50\% update & Zipfian & update-heavy (YCSB A) \\
+B & 95\% read, 5\% update & Zipfian & read-mostly (YCSB B) \\
+C & 100\% read & Zipfian & read-only (YCSB C) \\
+F & 50\% read, 50\% read-modify-write & Zipfian & creates read-then-write dependencies (YCSB F) \\
+W & 10\% read, 90\% update & Zipfian & replication stress (not a YCSB core workload) \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\section{Metrics}
+
+Table~\ref{tab:metrics} lists the metrics. Latency is recorded in log-linear histograms with at most
+0.8\% relative error. Throughput and latency exclude a warm-up period at the start of each run.
+
+\begin{table}[!htbp]
+\centering
+\footnotesize
+\caption{Metrics and how they are measured}
+\label{tab:metrics}
+\begin{tabular}{@{}L{3.6cm}L{10.2cm}@{}}
+\toprule
+Metric & Definition \\
+\midrule
+Throughput & successful operations per second in the measured window \\
+Latency & p50/p95/p99 per operation type, from the client's point of view \\
+Messages and bytes per operation & all inter-replica gRPC messages and their wire bytes, divided by client operations \\
+CPU per operation & user + system CPU time of all replicas, divided by client operations \\
+Update visibility & time from a write's creation at its origin to its application at another replica (valid because all replicas share one physical clock) \\
+Buffered fraction, session wait & share of remote updates held in the causal buffer; time a moving client waited for its causal context \\
+Availability & successful operations per 100~ms, split by the replica each client uses \\
+Linearizability & per-key verdict from Porcupine (ok, violated, or unknown on time-out) \\
+Causal violations & reads matching a causal bad pattern or returning a version older than a same-key write in their causal past \\
+Session violations & read-your-writes and monotonic-reads violations per client \\
+Staleness & fraction of stale reads; k- and t-staleness~\cite{bailis2012pbs} \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\section{Verification Procedure}
+
+Every run records every client operation: client, key, value identifier, returned version, serving
+replica, invocation and response time, and whether it failed. After the run the history is checked
+with four checks (Section~\ref{sec:theory-verify}):
+
+\begin{enumerate}[leftmargin=1.6em]
+\item \textbf{Linearizability} with Porcupine~\cite{athalye2017porcupine}, key by key, with a 5~s limit per key;
+time-outs are reported as unknown. A failed write is modelled as possibly taking effect at any later time.
+\item \textbf{Causal consistency:} the causal order is computed with one vector clock entry per client
+session; the bad patterns of Bouajjani et al.~\cite{bouajjani2017verifying} are searched for, and so are
+reads that return a version older than a same-key write in their causal past (forbidden by causal+
+consistency with last-writer-wins).
+\item \textbf{Session guarantees:} read-your-writes and monotonic reads per client.
+\item \textbf{Staleness:} stale-read rate and k-/t-staleness from real-time order.
+\end{enumerate}
+
+Histories of very fast runs were capped at 400{,}000 operations. Removing operations from a history
+cannot create a violation, so counts on capped histories are lower bounds. The checkers themselves are
+tested on hand-built histories containing each anomaly, and the weaker modes act as negative controls:
+a checker that never reports a violation would be useless.
+
+\section{Experimental Design}
+
+The research questions of Section~1.6 were turned into testable hypotheses:
+
+\begin{description}[leftmargin=2.6em,style=nextline]
+\item[H1] Eventual and causal latency does not depend on inter-replica delay; strong reads cost about one
+round trip ($2d$) and writes about two ($4d$).
+\item[H2] With sticky clients, causal consistency costs little relative to eventual consistency; its cost
+appears as dependency metadata, as buffering on certain topologies, and as waiting when clients move.
+\item[H3] Eventual mode shows causal, session and staleness anomalies; causal mode shows none of the first
+two but does serve stale reads; strong mode is linearizable in every run.
+\item[H4] During a partition, strong mode is unavailable on the minority side and available on the
+majority; eventual and causal mode remain available everywhere, and all modes converge after the heal.
+\item[H5] Growing the cluster from three to five replicas increases strong mode's message cost.
+\item[H6] Key skew increases contention-related effects (stale reads, ABD write-backs).
+\end{description}
+
+Table~\ref{tab:experiments} lists the eight experiments. Each configuration was repeated five times on a
+fresh cluster, in randomized order, with a different random seed per repetition.
+
+\begin{table}[!htbp]
+\centering
+\footnotesize
+\caption{Experiments (5 repetitions per configuration)}
+\label{tab:experiments}
+\begin{tabular}{@{}L{1.9cm}L{0.9cm}L{7.0cm}L{2.6cm}r@{}}
+\toprule
+Experiment & Tests & Factors & Fixed & Runs \\
+\midrule
+E1 Throughput--latency & H1 & mode $\times$ workload (A, B, F) $\times$ clients (1, 4, 16, 64) $\times$ delay (0, 10~ms) & 15~s, 3~s warm-up & 360 \\
+E2 Delay sweep & H1 & mode $\times$ delay (0, 1, 5, 10, 25, 50~ms) $\times$ workload (A, C) & 32 clients & 180 \\
+E3 Causal cost & H2 & \{eventual, causal\} $\times$ topology (uniform, asym3, asym6, geo3) $\times$ workload (B, A, W) $\times$ clients (sticky, random) & 32 clients, 10~ms & 240 \\
+E4 Anomalies & H3 & mode $\times$ topology (uniform, asym6, geo3) $\times$ clients (sticky, random) $\times$ workload (A, F) & 16 clients, 5~ms, 10~s & 180 \\
+E5 Partition & H4 & mode; replica 3 isolated from 10~s to 20~s of a 30~s run & A, 5~ms, 15 clients & 15 \\
+E6 Cluster size & H5 & mode $\times$ replicas (3, 5) $\times$ delay (0, 10~ms) & A, 30 clients & 60 \\
+E7 Key skew & H6 & mode $\times$ keys (uniform, Zipfian $\theta$ = 0.5, 0.99) & A, 10~ms, 32 clients & 45 \\
+E8 Triangle sweep & H2 & \{eventual, causal\} $\times$ slow-link factor $k \in \{1, 1.5, 1.75, 2, 2.25, 2.5, 3, 4, 6\}$ & A, sticky, 32 clients & 90 \\
+\midrule
+\multicolumn{4}{@{}l}{Total} & 1{,}170 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\section{Statistical Analysis}
+
+Following Hoefler and Belli~\cite{hoefler2015scientific}, the unit of replication is the run, not the
+individual operation. Results are reported as the mean over five runs with a 95\% confidence interval
+from Student's $t$ distribution. Pairs of modes are compared with Welch's $t$-test on the logarithm of
+throughput, so that the effect size is a ratio with its own confidence interval, and $p$-values are
+adjusted for multiple comparisons with the Holm method. Counts of runs with and without anomalies are
+compared with Fisher's exact test. The latency model of H1 is tested by linear regression of median
+latency on delay.
+
+\section{Tools and Techniques}
+
+\begin{itemize}[leftmargin=1.4em]
+\item \textbf{Go}~1.26 for the store, protocols, network emulator, client library, benchmark driver,
+checkers and experiment runner; goroutines and channels fit the concurrent, message-driven design.
+\item \textbf{gRPC and Protocol Buffers} for client-to-replica and replica-to-replica communication.
+\item \textbf{Porcupine}~\cite{athalye2017porcupine} for linearizability checking.
+\item \textbf{Python} (NumPy, SciPy, pandas, Matplotlib) for statistics, figures and the generated tables in
+this report.
+\item \textbf{Linux \texttt{taskset}} for pinning processes to cores; \textbf{Docker Compose} for
+demonstrations; \textbf{Git} for version control; \LaTeX{} for this report.
+\end{itemize}

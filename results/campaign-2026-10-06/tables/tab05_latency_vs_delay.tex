@@ -1,0 +1,48 @@
+\begin{table}[t]
+\centering
+\small
+\caption{Latency and throughput vs one-way delay (mean $\pm$ 95\% CI).}
+\label{tab:tab05_latency_vs_delay}
+\begin{tabular}{lllllll}
+\toprule
+workload & d (ms) & mode & read p50 (ms) & write p50 (ms) & throughput (ops/s) & runs \\
+\midrule
+A (50/50) & 0 & causal & 0.63 $\pm$ 0.01 & 0.65 $\pm$ 0.01 & 47,877 $\pm$ 493 & 5 \\
+A (50/50) & 0 & eventual & 0.59 $\pm$ 0.01 & 0.60 $\pm$ 0.01 & 51,442 $\pm$ 636 & 5 \\
+A (50/50) & 0 & strong & 1.86 $\pm$ 0.02 & 3.11 $\pm$ 0.03 & 11,992 $\pm$ 107 & 5 \\
+A (50/50) & 1 & causal & 0.65 $\pm$ 0.01 & 0.67 $\pm$ 0.01 & 46,497 $\pm$ 304 & 5 \\
+A (50/50) & 1 & eventual & 0.61 $\pm$ 0.00 & 0.62 $\pm$ 0.00 & 50,024 $\pm$ 156 & 5 \\
+A (50/50) & 1 & strong & 3.71 $\pm$ 0.01 & 7.40 $\pm$ 0.02 & 5,734 $\pm$ 18 & 5 \\
+A (50/50) & 5 & causal & 0.64 $\pm$ 0.00 & 0.67 $\pm$ 0.00 & 46,353 $\pm$ 145 & 5 \\
+A (50/50) & 5 & eventual & 0.60 $\pm$ 0.00 & 0.62 $\pm$ 0.00 & 50,349 $\pm$ 289 & 5 \\
+A (50/50) & 5 & strong & 11.41 $\pm$ 0.07 & 22.71 $\pm$ 0.07 & 1,851 $\pm$ 3 & 5 \\
+A (50/50) & 10 & causal & 0.64 $\pm$ 0.00 & 0.67 $\pm$ 0.00 & 46,350 $\pm$ 331 & 5 \\
+A (50/50) & 10 & eventual & 0.60 $\pm$ 0.01 & 0.61 $\pm$ 0.00 & 50,364 $\pm$ 489 & 5 \\
+A (50/50) & 10 & strong & 21.54 $\pm$ 0.07 & 42.97 $\pm$ 0.18 & 986 $\pm$ 3 & 5 \\
+A (50/50) & 25 & causal & 0.64 $\pm$ 0.00 & 0.67 $\pm$ 0.00 & 46,522 $\pm$ 339 & 5 \\
+A (50/50) & 25 & eventual & 0.61 $\pm$ 0.00 & 0.62 $\pm$ 0.00 & 50,233 $\pm$ 474 & 5 \\
+A (50/50) & 25 & strong & 51.56 $\pm$ 0.15 & 103.02 $\pm$ 0.00 & 411 $\pm$ 2 & 5 \\
+A (50/50) & 50 & causal & 0.64 $\pm$ 0.00 & 0.66 $\pm$ 0.00 & 46,565 $\pm$ 273 & 5 \\
+A (50/50) & 50 & eventual & 0.60 $\pm$ 0.00 & 0.62 $\pm$ 0.00 & 50,274 $\pm$ 270 & 5 \\
+A (50/50) & 50 & strong & 101.45 $\pm$ 0.00 & 202.90 $\pm$ 0.00 & 209 $\pm$ 1 & 5 \\
+C (read-only) & 0 & causal & 0.44 $\pm$ 0.00 & -- & 69,675 $\pm$ 636 & 5 \\
+C (read-only) & 0 & eventual & 0.43 $\pm$ 0.00 & -- & 71,867 $\pm$ 800 & 5 \\
+C (read-only) & 0 & strong & 1.73 $\pm$ 0.01 & -- & 17,294 $\pm$ 144 & 5 \\
+C (read-only) & 1 & causal & 0.44 $\pm$ 0.00 & -- & 70,194 $\pm$ 246 & 5 \\
+C (read-only) & 1 & eventual & 0.42 $\pm$ 0.00 & -- & 72,482 $\pm$ 271 & 5 \\
+C (read-only) & 1 & strong & 3.75 $\pm$ 0.02 & -- & 8,474 $\pm$ 34 & 5 \\
+C (read-only) & 5 & causal & 0.44 $\pm$ 0.00 & -- & 70,184 $\pm$ 592 & 5 \\
+C (read-only) & 5 & eventual & 0.42 $\pm$ 0.00 & -- & 72,526 $\pm$ 305 & 5 \\
+C (read-only) & 5 & strong & 11.69 $\pm$ 0.07 & -- & 2,732 $\pm$ 8 & 5 \\
+C (read-only) & 10 & causal & 0.44 $\pm$ 0.00 & -- & 70,480 $\pm$ 512 & 5 \\
+C (read-only) & 10 & eventual & 0.42 $\pm$ 0.00 & -- & 72,727 $\pm$ 594 & 5 \\
+C (read-only) & 10 & strong & 21.61 $\pm$ 0.09 & -- & 1,478 $\pm$ 3 & 5 \\
+C (read-only) & 25 & causal & 0.44 $\pm$ 0.00 & -- & 70,263 $\pm$ 293 & 5 \\
+C (read-only) & 25 & eventual & 0.42 $\pm$ 0.00 & -- & 72,773 $\pm$ 397 & 5 \\
+C (read-only) & 25 & strong & 51.77 $\pm$ 0.00 & -- & 619 $\pm$ 0 & 5 \\
+C (read-only) & 50 & causal & 0.44 $\pm$ 0.00 & -- & 70,388 $\pm$ 361 & 5 \\
+C (read-only) & 50 & eventual & 0.42 $\pm$ 0.00 & -- & 72,779 $\pm$ 315 & 5 \\
+C (read-only) & 50 & strong & 101.97 $\pm$ 0.00 & -- & 314 $\pm$ 0 & 5 \\
+\bottomrule
+\end{tabular}
+\end{table}

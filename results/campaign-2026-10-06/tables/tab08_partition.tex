@@ -1,0 +1,15 @@
+\begin{table}[t]
+\centering
+\small
+\caption{Availability during a partition isolating replica 3.}
+\label{tab:tab08_partition}
+\begin{tabular}{llllll}
+\toprule
+mode & majority throughput during partition (\% of before) & isolated replica (\% of before) & recovery after heal, majority / isolated (s) & linearizable runs & causal viol. \\
+\midrule
+eventual & 110 $\pm$ 0 & 128 $\pm$ 1 & 0.7 $\pm$ 0.3 / 1.2 $\pm$ 0.1 & 0/5 & 0 \\
+causal & 111 $\pm$ 1 & 132 $\pm$ 2 & 1.1 $\pm$ 0.1 / 1.7 $\pm$ 0.1 & 0/5 & 0 \\
+strong & 101 $\pm$ 2 & 0 $\pm$ 0 & 0.0 $\pm$ 0.0 / 0.3 $\pm$ 0.1 & 5/5 & 0 \\
+\bottomrule
+\end{tabular}
+\end{table}

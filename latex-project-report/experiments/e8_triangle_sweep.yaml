@@ -1,0 +1,21 @@
+name: e8_triangle_sweep
+description: >
+  Tests the triangle-inequality finding from the 2026-10-06 campaign. The link between
+  replicas 1 and 3 is k times slower than the other two links (base one-way delay 10 ms).
+  The triangle inequality d13 <= d12 + d23 holds for k <= 2 and is violated for k > 2
+  (strictly, waiting needs d13 > d12 + tau + d23, tau = the client's read-to-write gap, so
+  the threshold sits just above k = 2).
+  Prediction: with sticky clients, causal buffering and eventual-mode causal anomalies are
+  zero up to k = 2 (a dependency can never overtake its cause) and appear once k > 2,
+  growing with k. Jitter is 0 so the threshold is sharp.
+repetitions: 5
+defaults:
+  threads: 32
+  warmup: 3s
+  duration: 15s
+  delay: 10ms
+  affinity: sticky
+  workload: bench/workloads/workload_a.yaml
+factors:
+  mode: [eventual, causal]
+  topology: [asym1, asym1.5, asym1.75, asym2, asym2.25, asym2.5, asym3, asym4, asym6]

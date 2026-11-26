@@ -1,0 +1,24 @@
+\begin{table}[t]
+\centering
+\small
+\caption{3 vs 5 replicas.}
+\label{tab:tab10_cluster_size}
+\begin{tabular}{llllll}
+\toprule
+d (ms) & replicas & mode & throughput & write p50 (ms) & msgs/op \\
+\midrule
+0 & 3 & causal & 45,228 $\pm$ 107 & 0.64 $\pm$ 0.00 & 0.59 $\pm$ 0.00 \\
+0 & 3 & eventual & 48,298 $\pm$ 405 & 0.60 $\pm$ 0.00 & 0.62 $\pm$ 0.00 \\
+0 & 3 & strong & 12,023 $\pm$ 44 & 2.91 $\pm$ 0.02 & 3.01 $\pm$ 0.00 \\
+0 & 5 & causal & 45,685 $\pm$ 137 & 0.62 $\pm$ 0.00 & 1.17 $\pm$ 0.00 \\
+0 & 5 & eventual & 50,076 $\pm$ 107 & 0.56 $\pm$ 0.00 & 1.17 $\pm$ 0.00 \\
+0 & 5 & strong & 9,299 $\pm$ 94 & 3.77 $\pm$ 0.02 & 6.04 $\pm$ 0.01 \\
+10 & 3 & causal & 44,230 $\pm$ 289 & 0.65 $\pm$ 0.00 & 0.56 $\pm$ 0.00 \\
+10 & 3 & eventual & 47,218 $\pm$ 249 & 0.61 $\pm$ 0.00 & 0.59 $\pm$ 0.00 \\
+10 & 3 & strong & 925 $\pm$ 4 & 42.91 $\pm$ 0.15 & 3.02 $\pm$ 0.01 \\
+10 & 5 & causal & 43,805 $\pm$ 218 & 0.65 $\pm$ 0.00 & 1.13 $\pm$ 0.00 \\
+10 & 5 & eventual & 48,021 $\pm$ 169 & 0.59 $\pm$ 0.00 & 1.12 $\pm$ 0.00 \\
+10 & 5 & strong & 920 $\pm$ 4 & 43.12 $\pm$ 0.00 & 6.04 $\pm$ 0.02 \\
+\bottomrule
+\end{tabular}
+\end{table}

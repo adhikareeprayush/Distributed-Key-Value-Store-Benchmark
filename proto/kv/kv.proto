@@ -2,9 +2,13 @@ syntax = "proto3";
 
 package kv;
 
-option go_package = "github.com/yourorg/kvstore/proto/kv";
+option go_package = "github.com/adhikareeprayush/kv-store/proto/kv";
 
 // ── Service Definition ────────────────────────────────────────────────────────
+//
+// The client-facing API is identical in every consistency mode. The optional
+// `deps` fields carry the client's causal context; only causal mode reads them
+// (the client library leaves them empty in eventual and strong mode).
 
 service KVStore {
   rpc Put(PutRequest)       returns (PutResponse);
@@ -15,39 +19,46 @@ service KVStore {
 // ── Shared Types ──────────────────────────────────────────────────────────────
 
 message HLCTimestamp {
-  int64 wall_time = 1; // nanoseconds since Unix epoch
-  int32 logical   = 2; // tie-breaking counter
+  int64  wall_time = 1; // nanoseconds since Unix epoch
+  int32  logical   = 2; // tie-breaking counter
+  uint32 node_id   = 3; // replica that generated the timestamp
 }
 
 // ── Put ───────────────────────────────────────────────────────────────────────
 
 message PutRequest {
-  string key   = 1;
-  bytes  value = 2;
+  string                key   = 1;
+  bytes                 value = 2;
+  repeated HLCTimestamp deps  = 3; // causal context: newest timestamp observed per origin replica
 }
 
 message PutResponse {
-  HLCTimestamp timestamp = 1; // HLC timestamp assigned to this write
+  HLCTimestamp timestamp = 1; // version assigned to this write
+  uint32       served_by = 2; // node id of the coordinating replica
 }
 
 // ── Get ───────────────────────────────────────────────────────────────────────
 
 message GetRequest {
-  string key = 1;
+  string                key  = 1;
+  repeated HLCTimestamp deps = 2; // causal context; the replica waits until it covers these
 }
 
 message GetResponse {
   bytes        value     = 1; // empty if key does not exist
-  HLCTimestamp timestamp = 2; // timestamp of the write that produced this value
-  bool         found     = 3; // false if key does not exist
+  HLCTimestamp timestamp = 2; // version read (also set for tombstones)
+  bool         found     = 3; // false if key does not exist or is deleted
+  uint32       served_by = 4;
 }
 
 // ── Delete ────────────────────────────────────────────────────────────────────
 
 message DeleteRequest {
-  string key = 1;
+  string                key  = 1;
+  repeated HLCTimestamp deps = 2;
 }
 
 message DeleteResponse {
-  HLCTimestamp timestamp = 1; // HLC timestamp assigned to this deletion
+  HLCTimestamp timestamp = 1; // version of the tombstone
+  uint32       served_by = 2;
 }

@@ -1,0 +1,8 @@
+# Write heavy (10% read, 90% update): replication stress. Not a YCSB core workload.
+name: workload_write_heavy
+record_count: 1000
+read_proportion: 0.1
+update_proportion: 0.9
+field_length: 100
+request_distribution: zipfian
+zipfian_constant: 0.99

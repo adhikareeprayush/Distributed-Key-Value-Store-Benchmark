@@ -1,0 +1,14 @@
+name: e7_skew
+description: RQ6. Key-skew sensitivity (uniform, zipfian θ=0.5, zipfian θ=0.99).
+repetitions: 5
+defaults:
+  threads: 32
+  warmup: 3s
+  duration: 15s
+  delay: 10ms
+factors:
+  mode: [eventual, causal, strong]
+  distribution: [uniform, zipfian]
+  theta: [0.5, 0.99]
+exclude:
+  - {distribution: uniform, theta: 0.5}

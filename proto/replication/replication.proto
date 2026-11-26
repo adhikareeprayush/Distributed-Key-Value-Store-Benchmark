@@ -5,32 +5,70 @@ package replication;
 option go_package = "github.com/adhikareeprayush/kv-store/proto/replication";
 
 // ── Service Definition ────────────────────────────────────────────────────────
+//
+// Inter-replica protocol. All RPCs run over the same gRPC connections (and the
+// same emulated network links), so the modes differ only in which messages
+// they exchange, not in how messages travel.
 
 service Replication {
-  rpc Replicate(ReplicateRequest) returns (ReplicateResponse);
+  // Eventual and causal modes: one long-lived FIFO stream per origin→peer link.
+  // The origin sends batches of updates; the peer returns cumulative acks so
+  // the origin can retransmit after a reconnect (e.g. after a partition heals).
+  rpc Stream(stream Batch) returns (stream Ack);
+
+  // Strong mode (multi-writer ABD majority register): query and store phases.
+  rpc QuorumRead(QuorumReadRequest)   returns (QuorumReadResponse);
+  rpc QuorumWrite(QuorumWriteRequest) returns (QuorumWriteResponse);
 }
 
 // ── Shared Types ──────────────────────────────────────────────────────────────
 
 message HLCTimestamp {
-  int64 wall_time = 1; // nanoseconds since Unix epoch
-  int32 logical   = 2; // tie-breaking counter
+  int64  wall_time = 1; // nanoseconds since Unix epoch
+  int32  logical   = 2; // tie-breaking counter
+  uint32 node_id   = 3; // replica that generated the timestamp
 }
 
-// ── Replicate ─────────────────────────────────────────────────────────────────
+// ── Stream (eventual / causal) ────────────────────────────────────────────────
 
-message ReplicateRequest {
-  string              key       = 1;
-  bytes               value     = 2;
-  HLCTimestamp        timestamp = 3;
-  repeated Dependency deps      = 4; // empty in eventual mode, populated in causal mode
+message Update {
+  string                key     = 2;
+  bytes                 value   = 3;
+  bool                  deleted = 4;
+  HLCTimestamp          version = 5;
+  repeated HLCTimestamp deps    = 6; // causal mode: dependency vector, one entry per origin
 }
 
-message Dependency {
-  string       key    = 1; // the key this write causally depends on
-  HLCTimestamp min_ts = 2; // the minimum timestamp that key must be at before this write can apply
+message Batch {
+  uint32          origin    = 1;
+  repeated Update updates   = 2;
+  uint64          first_seq = 3; // per-link sequence number of updates[0]; the rest follow consecutively
 }
 
-message ReplicateResponse {
-  bool success = 1; // true if the write was accepted and applied (or buffered in causal mode)
+message Ack {
+  uint64 seq = 1; // highest sequence number received, cumulative
+}
+
+// ── Quorum register (strong) ──────────────────────────────────────────────────
+
+message QuorumReadRequest {
+  string key = 1;
+}
+
+message QuorumReadResponse {
+  bool         exists  = 1;
+  bytes        value   = 2;
+  bool         deleted = 3;
+  HLCTimestamp version = 4;
+}
+
+message QuorumWriteRequest {
+  string       key     = 1;
+  bytes        value   = 2;
+  bool         deleted = 3;
+  HLCTimestamp version = 4;
+}
+
+message QuorumWriteResponse {
+  bool applied = 1; // false if the replica already held a newer version (still an ack)
 }
