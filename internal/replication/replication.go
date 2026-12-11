@@ -1,12 +1,13 @@
-// Package replication implements the three consistency protocols. They share
-// the store, the HLC, the gRPC transport, and the client API; they differ only
-// in what a replica does on a client read or write and which messages it sends:
+// Package replication implements the two consistency protocols. They share
+// the store, the HLC, the gRPC transport, the update stream and the client
+// API; they differ only in what a replica does on a client request and on the
+// arrival of a remote update:
 //
-//	eventual  write locally, stream the update to peers (FIFO, async); read locally
-//	causal    as eventual, plus a dependency vector per update, a causal delivery
-//	          buffer at receivers, and a wait for the client's causal context
-//	strong    multi-writer ABD majority register: two-phase quorum writes,
-//	          quorum reads with write-back — linearizable
+//	eventual  write locally, stream the update to peers (FIFO, async); read
+//	          locally; apply remote updates on arrival (last writer wins)
+//	causal    as eventual, plus a dependency vector per update, a causal
+//	          delivery buffer at receivers, and a wait for the client's causal
+//	          context when the client arrives from another replica
 package replication
 
 import (
@@ -23,10 +24,7 @@ import (
 	pb "github.com/adhikareeprayush/kv-store/proto/replication"
 )
 
-var Modes = []string{"eventual", "causal", "strong"}
-
-// ErrNoQuorum is returned when a strong-mode operation cannot reach a majority.
-var ErrNoQuorum = errors.New("replication: quorum not reached")
+var Modes = []string{"eventual", "causal"}
 
 // Protocol is the per-mode behaviour behind the client API.
 type Protocol interface {
@@ -43,7 +41,7 @@ type Protocol interface {
 type Peer struct {
 	ID     uint32
 	Client pb.ReplicationClient
-	Out    *Outbox // eventual and causal only
+	Out    *Outbox
 }
 
 // Env is the state shared by every protocol on one node.
@@ -65,8 +63,6 @@ func New(mode string, env Env, buf *buffer.Buffer) (Protocol, error) {
 			return nil, errors.New("replication: causal mode needs a buffer")
 		}
 		return &Causal{env: env, buf: buf}, nil
-	case "strong":
-		return &Strong{env: env, BackgroundTimeout: 30 * time.Second}, nil
 	}
 	return nil, fmt.Errorf("replication: unknown mode %q", mode)
 }
@@ -175,166 +171,6 @@ func CausalApplyHook(m *metrics.Node) buffer.ApplyHook {
 			m.BufferWait.Record(0)
 		}
 		m.UpdatesApplied.Add(1)
-	}
-}
-
-// ── Strong (multi-writer ABD) ────────────────────────────────────────────────
-
-// Strong implements a linearizable multi-writer register per key over majority
-// quorums (Attiya, Bar-Noy & Dolev; Lynch & Shvartsman's multi-writer form).
-// Versions are HLC timestamps, whose node-id tie-breaker plays the role of the
-// writer id in ABD tags.
-//
-//	write: (1) query a majority for the highest version; (2) pick a larger
-//	       version; (3) store at a majority.
-//	read:  (1) query a majority; (2) if replies disagree, write the highest
-//	       version back to a majority; (3) return it.
-//
-// The local replica is one quorum member. Stragglers keep running in the
-// background so that minority replicas also receive writes.
-type Strong struct {
-	env               Env
-	BackgroundTimeout time.Duration
-}
-
-func (s *Strong) majority() int { return s.env.N/2 + 1 }
-
-func (s *Strong) Write(ctx context.Context, key string, data []byte, deleted bool, _ []hlc.Timestamp) (hlc.Timestamp, error) {
-	cur, _, err := s.query(ctx, key)
-	if err != nil {
-		return hlc.Timestamp{}, err
-	}
-	if err := s.env.Clock.Observe(cur.Version); err != nil {
-		return hlc.Timestamp{}, err
-	}
-	ts, err := s.env.Clock.Send()
-	if err != nil {
-		return hlc.Timestamp{}, err
-	}
-	if err := s.store(ctx, key, store.Value{Data: data, Version: ts, Deleted: deleted}); err != nil {
-		return hlc.Timestamp{}, err
-	}
-	return ts, nil
-}
-
-func (s *Strong) Read(ctx context.Context, key string, _ []hlc.Timestamp) (store.Value, bool, error) {
-	s.env.Metrics.ABDReads.Add(1)
-	best, agree, err := s.query(ctx, key)
-	if err != nil {
-		return store.Value{}, false, err
-	}
-	if best.Version.IsZero() {
-		return store.Value{}, false, nil // no quorum member has ever seen the key
-	}
-	if !agree {
-		// Some quorum member is behind: make the value we return durable at a
-		// majority so no later read can return an older one.
-		s.env.Metrics.ABDWriteBacks.Add(1)
-		if err := s.store(ctx, key, best); err != nil {
-			return store.Value{}, false, err
-		}
-	}
-	return best, true, nil
-}
-
-func (s *Strong) Deliver(uint32, []*pb.Update) {} // strong mode does not use streams
-
-// query returns the highest version held by a majority and whether every
-// member of that majority held the same version.
-func (s *Strong) query(ctx context.Context, key string) (store.Value, bool, error) {
-	local, _ := s.env.Store.Lookup(key)
-	best, agree := local, true
-
-	replies, err := s.quorum(ctx, false, func(cctx context.Context, p *Peer) (any, error) {
-		s.env.Metrics.QuorumReadsSent.Add(1)
-		return p.Client.QuorumRead(cctx, &pb.QuorumReadRequest{Key: key})
-	})
-	if err != nil {
-		return store.Value{}, false, err
-	}
-	for _, r := range replies {
-		resp := r.(*pb.QuorumReadResponse)
-		var v store.Value
-		if resp.Exists {
-			v = store.Value{Data: resp.Value, Deleted: resp.Deleted, Version: FromPB(resp.Version)}
-		}
-		if v.Version != local.Version {
-			agree = false
-		}
-		if v.Version.After(best.Version) {
-			best = v
-		}
-	}
-	return best, agree, nil
-}
-
-// store installs val locally and at enough peers to form a majority.
-func (s *Strong) store(ctx context.Context, key string, val store.Value) error {
-	s.env.Store.Apply(key, val)
-	req := &pb.QuorumWriteRequest{Key: key, Value: val.Data, Deleted: val.Deleted, Version: ToPB(val.Version)}
-	_, err := s.quorum(ctx, true, func(cctx context.Context, p *Peer) (any, error) {
-		s.env.Metrics.QuorumWritesSent.Add(1)
-		return p.Client.QuorumWrite(cctx, req)
-	})
-	return err
-}
-
-// quorum calls every peer concurrently and returns as soon as majority-1
-// replies have arrived (the local replica is the remaining member). With
-// detach, calls outlive the request so that slow replicas still converge;
-// otherwise stragglers are cancelled once the quorum is reached.
-func (s *Strong) quorum(ctx context.Context, detach bool, call func(context.Context, *Peer) (any, error)) ([]any, error) {
-	need := s.majority() - 1
-	if need <= 0 {
-		return nil, nil
-	}
-	var callCtx context.Context
-	var cancel context.CancelFunc
-	if detach {
-		callCtx, cancel = context.WithTimeout(context.Background(), s.BackgroundTimeout)
-	} else {
-		callCtx, cancel = context.WithCancel(ctx)
-	}
-
-	type reply struct {
-		v   any
-		err error
-	}
-	replies := make(chan reply, len(s.env.Peers)) // buffered: callers never block
-	var wg sync.WaitGroup
-	for _, p := range s.env.Peers {
-		wg.Add(1)
-		go func(p *Peer) {
-			defer wg.Done()
-			v, err := call(callCtx, p)
-			replies <- reply{v, err}
-		}(p)
-	}
-	if detach {
-		go func() { wg.Wait(); cancel() }()
-	} else {
-		defer cancel()
-	}
-
-	var got []any
-	failures := 0
-	for {
-		select {
-		case r := <-replies:
-			if r.err != nil {
-				if failures++; failures > len(s.env.Peers)-need {
-					s.env.Metrics.QuorumFailures.Add(1)
-					return nil, fmt.Errorf("%w: %v", ErrNoQuorum, r.err)
-				}
-				continue
-			}
-			if got = append(got, r.v); len(got) == need {
-				return got, nil
-			}
-		case <-ctx.Done():
-			s.env.Metrics.QuorumFailures.Add(1)
-			return nil, fmt.Errorf("%w: %v", ErrNoQuorum, ctx.Err())
-		}
 	}
 }
 

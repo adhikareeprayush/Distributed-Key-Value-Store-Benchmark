@@ -5,11 +5,8 @@
 // jitter (±Jitter, like tc-netem's default). Delivery stays in order, as on a
 // TCP connection: a chunk is never delivered before the chunk sent ahead of it.
 // Because the wrapper sits under gRPC, every RPC and stream message — data,
-// acks, quorum replies, HTTP/2 control frames — pays the emulated latency, so a
+// acks, HTTP/2 control frames — pays the emulated latency, so a
 // request/response costs one emulated RTT (2 × one-way delay).
-//
-// A Link can also be blocked to emulate a network partition: bytes queue up
-// and are delivered after Unblock, as TCP retransmission would after a heal.
 package netem
 
 import (
@@ -25,22 +22,14 @@ import (
 // Link holds the emulated properties of a (symmetric) link to one peer. All
 // connections wrapped by the same Link share its settings.
 type Link struct {
-	mu      sync.Mutex
-	delay   time.Duration
-	jitter  time.Duration
-	rng     *rand.Rand
-	blocked bool
-	unblock chan struct{} // closed when the link is unblocked
+	mu     sync.Mutex
+	delay  time.Duration
+	jitter time.Duration
+	rng    *rand.Rand
 }
 
 func NewLink(delay, jitter time.Duration, seed int64) *Link {
-	return &Link{delay: delay, jitter: jitter, rng: rand.New(rand.NewSource(seed)), unblock: closedChan()}
-}
-
-func closedChan() chan struct{} {
-	ch := make(chan struct{})
-	close(ch)
-	return ch
+	return &Link{delay: delay, jitter: jitter, rng: rand.New(rand.NewSource(seed))}
 }
 
 // Set changes the delay and jitter for chunks sent from now on.
@@ -56,31 +45,6 @@ func (l *Link) Delay() time.Duration {
 	return l.delay
 }
 
-// Block partitions the link: nothing is delivered until Unblock.
-func (l *Link) Block() {
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	if !l.blocked {
-		l.blocked = true
-		l.unblock = make(chan struct{})
-	}
-}
-
-func (l *Link) Unblock() {
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	if l.blocked {
-		l.blocked = false
-		close(l.unblock)
-	}
-}
-
-func (l *Link) Blocked() bool {
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	return l.blocked
-}
-
 // sample returns the one-way latency for the next chunk.
 func (l *Link) sample() time.Duration {
 	l.mu.Lock()
@@ -92,27 +56,19 @@ func (l *Link) sample() time.Duration {
 	return max(d, 0)
 }
 
-// waitDeliverable blocks until t has passed and the link is not partitioned.
-func (l *Link) waitDeliverable(t time.Time, done <-chan struct{}) bool {
-	for {
-		if d := time.Until(t); d > 0 {
-			timer := time.NewTimer(d)
-			select {
-			case <-timer.C:
-			case <-done:
-				timer.Stop()
-				return false
-			}
-		}
-		l.mu.Lock()
-		ch := l.unblock
-		l.mu.Unlock()
-		select {
-		case <-ch:
-			return true
-		case <-done:
-			return false
-		}
+// waitUntil blocks until t has passed; it returns false if done closes first.
+func waitUntil(t time.Time, done <-chan struct{}) bool {
+	d := time.Until(t)
+	if d <= 0 {
+		return true
+	}
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+	select {
+	case <-timer.C:
+		return true
+	case <-done:
+		return false
 	}
 }
 
@@ -194,7 +150,7 @@ func (c *delayConn) writeLoop() {
 	for {
 		select {
 		case ch := <-c.writeQ:
-			if !c.link.waitDeliverable(ch.at, c.done) {
+			if !waitUntil(ch.at, c.done) {
 				return
 			}
 			if _, err := c.Conn.Write(ch.data); err != nil {
@@ -247,7 +203,7 @@ func (c *delayConn) Read(b []byte) (int, error) {
 		case <-c.done:
 			return 0, io.EOF
 		}
-		if !c.link.waitDeliverable(ch.at, c.done) {
+		if !waitUntil(ch.at, c.done) {
 			return 0, io.EOF
 		}
 		if ch.err != nil {

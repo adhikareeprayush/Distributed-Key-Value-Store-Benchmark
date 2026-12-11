@@ -10,8 +10,6 @@ import (
 	"fmt"
 	"net/http"
 	"sort"
-	"strconv"
-	"strings"
 	"sync"
 	"time"
 
@@ -46,7 +44,7 @@ type Config struct {
 	Mode  string
 	Peers map[uint32]string // peer id -> address (excluding self)
 	// Links, when set for a peer, routes that connection through an emulated
-	// link (delay, jitter, partitions). Peers without a link use plain TCP.
+	// link (delay, jitter). Peers without a link use plain TCP.
 	Links map[uint32]*netem.Link
 	Clock *hlc.Clock // optional; defaults to hlc.New(ID)
 	// SampleEvery sets how often buffer and outbox depths are sampled.
@@ -130,12 +128,10 @@ func New(cfg Config) (*Node, error) {
 	}
 	n.Proto = proto
 
-	if cfg.Mode != "strong" {
-		for _, p := range n.peers {
-			p.Out = replication.NewOutbox(cfg.ID, p.ID, p.Client, n.Metrics)
-			n.wg.Add(1)
-			go func(o *replication.Outbox) { defer n.wg.Done(); o.Run() }(p.Out)
-		}
+	for _, p := range n.peers {
+		p.Out = replication.NewOutbox(cfg.ID, p.ID, p.Client, n.Metrics)
+		n.wg.Add(1)
+		go func(o *replication.Outbox) { defer n.wg.Done(); o.Run() }(p.Out)
 	}
 	n.wg.Add(1)
 	go n.sample()
@@ -195,8 +191,6 @@ func rpcError(err error) error {
 		return status.Error(codes.DeadlineExceeded, err.Error())
 	case errors.Is(err, context.Canceled):
 		return status.Error(codes.Canceled, err.Error())
-	case errors.Is(err, replication.ErrNoQuorum):
-		return status.Error(codes.Unavailable, err.Error())
 	}
 	return status.Error(codes.Internal, err.Error())
 }
@@ -291,21 +285,6 @@ func (n *Node) Stream(stream repb.Replication_StreamServer) error {
 	}
 }
 
-func (n *Node) QuorumRead(_ context.Context, req *repb.QuorumReadRequest) (*repb.QuorumReadResponse, error) {
-	v, ok := n.Store.Lookup(req.Key)
-	if !ok {
-		return &repb.QuorumReadResponse{}, nil
-	}
-	return &repb.QuorumReadResponse{Exists: true, Value: v.Data, Deleted: v.Deleted, Version: replication.ToPB(v.Version)}, nil
-}
-
-func (n *Node) QuorumWrite(_ context.Context, req *repb.QuorumWriteRequest) (*repb.QuorumWriteResponse, error) {
-	version := replication.FromPB(req.Version)
-	_ = n.Clock.Observe(version)
-	applied := n.Store.Apply(req.Key, store.Value{Data: req.Value, Deleted: req.Deleted, Version: version})
-	return &repb.QuorumWriteResponse{Applied: applied}, nil
-}
-
 // ── admin HTTP ───────────────────────────────────────────────────────────────
 
 // AdminHandler serves:
@@ -314,8 +293,6 @@ func (n *Node) QuorumWrite(_ context.Context, req *repb.QuorumWriteRequest) (*re
 //	GET  /metrics                 metrics snapshot (JSON)
 //	POST /metrics/reset           zero all metrics
 //	GET  /state?prefix=p          versions of keys with prefix (convergence checks)
-//	POST /partition?peers=2,3     block the links to those peers
-//	POST /heal                    unblock every link
 func (n *Node) AdminHandler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/healthz", func(w http.ResponseWriter, _ *http.Request) {
@@ -336,44 +313,7 @@ func (n *Node) AdminHandler() http.Handler {
 		}
 		writeJSON(w, out)
 	})
-	mux.HandleFunc("/partition", func(w http.ResponseWriter, r *http.Request) {
-		ids, err := parseIDs(r.URL.Query().Get("peers"))
-		if err != nil {
-			http.Error(w, err.Error(), http.StatusBadRequest)
-			return
-		}
-		for _, id := range ids {
-			l := n.cfg.Links[id]
-			if l == nil {
-				http.Error(w, fmt.Sprintf("peer %d has no emulated link (start with --netem)", id), http.StatusBadRequest)
-				return
-			}
-			l.Block()
-		}
-		_, _ = fmt.Fprintf(w, "blocked %v\n", ids)
-	})
-	mux.HandleFunc("/heal", func(w http.ResponseWriter, _ *http.Request) {
-		for _, l := range n.cfg.Links {
-			l.Unblock()
-		}
-		_, _ = w.Write([]byte("healed\n"))
-	})
 	return mux
-}
-
-func parseIDs(raw string) ([]uint32, error) {
-	var ids []uint32
-	for _, f := range strings.Split(raw, ",") {
-		if f = strings.TrimSpace(f); f == "" {
-			continue
-		}
-		v, err := strconv.ParseUint(f, 10, 32)
-		if err != nil {
-			return nil, fmt.Errorf("bad peer id %q", f)
-		}
-		ids = append(ids, uint32(v))
-	}
-	return ids, nil
 }
 
 func writeJSON(w http.ResponseWriter, v any) {

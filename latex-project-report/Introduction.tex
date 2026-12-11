@@ -5,128 +5,154 @@
 \section{Background}
 
 Modern applications such as social networks, online shops and collaborative editors keep their data
-in distributed stores that replicate every item on several machines. Replication lets a store survive
-machine failures and serve reads close to its users, but it introduces a fundamental difficulty: when
-several machines hold copies of the same data, the copies can disagree.
+in distributed stores that replicate every item on several machines, often in several geographic
+regions. Replication lets a store survive machine failures and serve reads close to its users, but it
+introduces a fundamental difficulty: when several machines hold copies of the same data, the copies can
+disagree.
 
-The CAP theorem, conjectured by Brewer and proved by Gilbert and Lynch~\cite{gilbert2002brewer},
-states that when the network is partitioned a replicated system cannot be both consistent and
-available. Systems therefore choose a \emph{consistency model}---a contract describing which values
-a read may return. At one end of the spectrum, \emph{eventual consistency} lets every replica accept
-writes immediately and only promises that replicas converge once updates stop~\cite{vogels2009eventually};
-it is fast and always available, but clients can observe surprising anomalies, such as a reply that
-appears before the message it answers. At the other end, \emph{linearizability} (strong
-consistency)~\cite{herlihy1990linearizability} makes the replicated store behave like a single copy,
-at the price of coordinating with other replicas on every operation and of becoming unavailable to a
-minority of replicas cut off by a partition.
+Systems therefore choose a \emph{consistency model}---a contract describing which values a read may
+return. \emph{Eventual consistency} lets every replica accept writes immediately and only promises that
+replicas converge once updates stop~\cite{vogels2009eventually}; it is fast and always available, but
+clients can observe confusing anomalies, such as a reply that appears before the message it answers.
+Stronger models such as linearizability~\cite{herlihy1990linearizability} remove all anomalies but need
+coordination on every operation and, by the CAP theorem~\cite{gilbert2002brewer}, cannot stay available
+on both sides of a network partition.
 
-\emph{Causal consistency} sits between the two. It requires every replica to respect the
-happens-before order~\cite{lamport1978time} between operations: if one operation could have
-influenced another---because the same client issued both, or because the second read the value
-written by the first---then everyone must observe them in that order, while unrelated operations may
-be observed in any order. Lloyd et al.\ argue that causal consistency (with convergence) is the
-strongest model that remains available under partitions~\cite{lloyd2011cops}. Practical causal stores
-attach dependency metadata to each write and delay updates whose dependencies have not yet arrived;
-CausalSpartan~\cite{roohitavaf2017causalspartan} does so with Hybrid Logical
+\emph{Causal consistency} sits between them. It requires every replica to respect the happens-before
+order~\cite{lamport1978time} between operations: if one operation could have influenced another---because
+the same client issued both, or because the second read the value written by the first---then everyone
+must observe them in that order, while unrelated operations may be observed in any order. It rules out
+the most confusing anomalies of eventual consistency. Mahajan et al.\ showed that no consistency model
+stronger than real-time causal consistency can be provided by a system that is always available and
+one-way convergent~\cite{mahajan2011cac}, and Lloyd et al.\ built on this to argue for causal consistency with
+convergence in wide-area stores~\cite{lloyd2011cops}.
+Practical causal stores attach dependency metadata to each write and delay updates whose dependencies
+have not yet arrived; CausalSpartan~\cite{roohitavaf2017causalspartan} does so with Hybrid Logical
 Clocks~\cite{kulkarni2014logical}, compact timestamps that track causality while staying close to
 physical time.
 
 \section{Problem Statement}
 
-The choice of consistency model is among the most consequential decisions in the design of a
-replicated system, yet it is usually made from qualitative arguments. Quantitative comparisons exist,
-but most of them measure systems that differ in more than their consistency protocol: different
-database engines~\cite{ferreira2025benchmarking}, or several consistency levels served by a single
-replication scheme that changes only where reads are routed~\cite{terry2013pileus}. Few compare all
-three tiers---eventual, causal and strong---and fewer still check which guarantee each configuration
-actually delivered during the measurement.
+Because causal consistency needs no coordination, its price is paid in other ways: in metadata carried
+by every update, in \emph{visibility delay} when a replica must hold an update until its dependencies
+arrive, and in \emph{waiting} when a client moves to a replica that has not yet seen the client's causal
+past. Whether these costs matter depends on when they occur, and that is rarely stated precisely.
+Designers are told that causal consistency is ``slightly more expensive'' than eventual consistency, or
+that clients must be sticky~\cite{bailis2013hat}, but not \emph{for which networks} dependency waiting
+happens, \emph{how much} of it to expect, or \emph{how often} a client may move before moving dominates.
 
-That last point is not academic. Our own mid-term prototype labelled a mode ``strong'' although its
-reads were served locally and were therefore not linearizable, tracked causal dependencies per
-replica instead of per client, and used a ``Zipfian'' key generator that produced almost uniform
-keys. Its measurements looked plausible and even suggested a surprising result (strong consistency
-outperforming causal consistency) that was an artefact of these defects. A benchmark that does not
-verify the guarantee it claims to measure can therefore mislead, and the cost of a consistency model
-cannot be stated meaningfully without evidence that the model was delivered.
+Two observations make the question sharper. First, an update can only wait for a dependency if the
+dependency travelled more slowly than the update that depends on it, which requires the network's delays
+to violate the triangle inequality (Section~\ref{sec:theory-triangle}). Such violations are common in
+network latencies between cloud regions and on the Internet~\cite{lumezanu2009triangle,xu2026performant};
+they matter for a replicated store when its replication delays follow the network delays and its clients'
+dependencies are fresher than the violation margin. Second, the cost
+of a moving client depends on how often it moves, not only on whether it moves. A measurement of causal
+consistency's cost is therefore incomplete unless it varies the delay matrix and the switching frequency.
 
-The problem addressed by this project is therefore twofold: (i) to measure what each step up the
-consistency spectrum costs---in latency, throughput, network traffic, CPU and availability---when
-the protocol is the \emph{only} thing that changes, and (ii) to show, for every measurement, which
-guarantee was actually provided and which anomalies the weaker models exhibited.
+A further requirement is that the measurement shows which guarantee was actually delivered. Our own
+mid-term prototype tracked causal dependencies per replica instead of per client and used a ``Zipfian''
+key generator that produced almost uniform keys; its measurements looked plausible but did not measure
+the protocol its name claimed (Section~\ref{sec:audit}).
+
+The problem addressed by this project is therefore: on one stack where the consistency protocol is the
+only thing that changes, (i) measure when causal consistency costs throughput, visibility or waiting
+relative to eventual consistency, (ii) test whether those costs can be predicted from the delay matrix
+and the workload, and (iii) check, for every run, that causal consistency was delivered.
 
 \section{Gap Identification}
 
-The closest prior work falls into four groups, reviewed in Chapter~\ref{ch:lit}:
-
-\begin{itemize}[leftmargin=1.4em]
-\item \textbf{Several levels over one replication scheme.} Pileus~\cite{terry2013pileus} offers
-strong, causal and eventual reads (among others) over a primary-backup store and measures per-level
-latency; Quelea~\cite{sivaramakrishnan2015quelea} enforces eventual, causal and strong contracts in a
-layer above Cassandra. Both compare levels, but over a single underlying replication scheme rather
-than distinct protocols, and neither verifies the delivered guarantee from the observed histories.
-\item \textbf{Two tiers in one codebase.} DKVF~\cite{roohitavaf2018dkvf}, Cure~\cite{akkoorath2016cure}
-and TCCStore~\cite{jiang2023tunable} compare eventual and causal designs; UniStore~\cite{bravo2021unistore}
-combines causal and strong operations. None places all three tiers side by side.
-\item \textbf{Different engines.} Ferreira et al.~\cite{ferreira2025benchmarking} compare weak and strong
-settings within Cassandra, MongoDB and Redis; the engines offer different, non-equivalent levels and
-none of the comparisons isolates a causal protocol on a common implementation.
-\item \textbf{Checking without comparison.} Paxi~\cite{ailijiang2019paxi} checks linearizability in a
-benchmark framework for strongly consistent protocols, but implements no causal protocol; checkers for
-causal consistency~\cite{bouajjani2017verifying} are used without a performance comparison.
-\end{itemize}
-
-To our knowledge, no study benchmarks \emph{distinct} eventual, causal-delivery and
-quorum-linearizable replication protocols over a shared stack while \emph{verifying every run}
-against each consistency model. A second, narrower gap concerns \emph{when} causal consistency is
-expensive: the condition under which updates must wait for their dependencies is known for causal
-message delivery~\cite{mattern1995nonblocking} and implicit in later analyses~\cite{bravo2017saturn},
-but we found no work that states and measures it as the determinant of dependency waiting in
-causally consistent key-value stores.
+The triangle-inequality condition itself is not new: it was identified for causal \emph{message delivery}
+in the 1990s~\cite{adelstein1995realtime,schwarz1994holygrail}, it underlies Saturn's definition of optimal
+update visibility~\cite{bravo2017saturn}, and Lima et al.\ observe that it need not hold between two replicas
+of a cloud store when clients notify each other out of band~\cite{lima2023efficient}. Systems that compare
+eventual and causal consistency on one codebase~\cite{roohitavaf2018dkvf,akkoorath2016cure,jiang2023tunable}
+vary load, locality and cluster size; the stickiness requirement for moving clients is known
+qualitatively~\cite{bailis2013hat}, and the cost of moving has been measured at fixed or narrowly varied
+shares of moving operations~\cite{bravo2017saturn,afonso2020gesto,jiang2023tunable}.
+Our literature search (Chapter~\ref{ch:lit}) found no study that, for a causally consistent key-value
+store, (a) sweeps the delay matrix across the triangle-inequality threshold and measures dependency
+waiting and the anomalies of an eventually consistent control on either side, (b) checks a replay of each
+recorded history against the waiting the buffer actually produced, and predicts that waiting from
+histories recorded without causal consistency, and (c) measures how the cost of moving clients depends on
+how often they move, over three orders of magnitude of the switching interval, against a closed-form
+model---with every run's history checked. Parts of (b) and (c) are close to earlier work: the replay's
+release rule is Saturn's optimal visibility time, and migration costs have been measured at fixed shares
+(Chapter~\ref{ch:lit}). A literature search cannot prove that no such study exists; the contribution
+claimed is the measurement and the prediction, not the discovery of the condition.
 
 \section{Motivation}
 
-Students and engineers usually meet consistency models through definitions and anomaly examples,
-not through measurements. A small, faithful system in which the three models can be switched,
-measured and checked side by side turns those definitions into numbers: how many milliseconds a
-quorum costs, how many anomalies eventual consistency produces, and when causal consistency is
-almost free and when it is not. Building such a system also exposes how easy it is to implement a
-consistency model incorrectly---a lesson our own mid-term prototype taught us directly.
+Students and engineers usually meet consistency models through definitions and anomaly examples, not
+through measurements. A small, faithful system in which the two models can be switched, measured and
+checked side by side turns those definitions into numbers---and a single, testable condition (``does any
+direct link take longer than a two-hop path?'') is easier to act on than a general warning that causal
+consistency has overheads. Building such a system also exposes how easy it is to implement a consistency
+model incorrectly, a lesson our own mid-term prototype taught us directly.
 
 \section{Objectives}
 
 \begin{itemize}[leftmargin=1.4em]
-\item To design and implement a replicated key-value store in Go in which eventual, causal and strong
-(linearizable) replication protocols share one storage layer, transport, client library and
-benchmark driver.
-\item To verify, for every benchmark run, the guarantee each protocol delivered, using history-based
-checks for linearizability, causal consistency, session guarantees and staleness.
-\item To quantify the latency, throughput, network, CPU and availability cost of each step up the
-consistency spectrum under emulated network conditions, with repeated runs and statistical analysis.
+\item To design and implement a replicated key-value store in Go in which an eventual and a causal
+replication protocol share one storage layer, transport, client library and benchmark driver, with
+emulated inter-replica links.
+\item To measure the cost of causal consistency relative to eventual consistency with sticky clients, across
+topologies that satisfy and that violate the triangle inequality, and with clients that switch replicas at
+controlled frequencies.
+\item To predict dependency waiting and session waits from the delay matrix and each run's history, and to
+compare the prediction with the measurement.
+\item To check the complete history of every run for causal consistency and session guarantees.
 \end{itemize}
 
 \section{Research Questions}
 
+Causal consistency always pays for its metadata; what the network and the clients decide is whether
+updates and clients also have to \emph{wait}. The study therefore asks one main question:
+
+\begin{quote}
+\emph{In a replicated key-value store with a dependency-checking causal protocol, beyond the fixed cost of
+its metadata, under which network and client-movement conditions do updates and clients have to wait, how
+long do they wait, and can that waiting be bounded and predicted from the delay matrix and a recorded
+trace?}
+\end{quote}
+
+It is divided into four sub-questions, each answered by the experiments named in brackets
+(Table~\ref{tab:experiments}):
+
 \begin{description}[leftmargin=3.2em,style=nextline]
-\item[RQ1] How do latency and throughput of each mode change from a local network to wide-area delays?
-\item[RQ2] What does causal consistency cost relative to eventual consistency, and where does the cost come from?
-\item[RQ3] Which anomalies does each mode actually exhibit?
-\item[RQ4] How does each mode behave during a network partition?
-\item[RQ5] How sensitive are the results to cluster size and key skew?
+\item[RQ1] With clients that stay on one replica, what is the fixed cost of causal consistency relative to
+eventual consistency in throughput, CPU time and network traffic, how does it grow with the share of
+writes, and does the topology change it? (E1)
+\item[RQ2] When do causal updates have to wait for their dependencies---does the waiting follow the
+triangle structure of the delays rather than their size---how much does it delay the visibility of
+updates, and how well can the share of waiting updates be bounded in advance and predicted by replaying a
+recorded trace, including one recorded in eventual mode? (E1, E2)
+\item[RQ3] How do the waiting of clients that switch replicas and the throughput it costs depend on how
+often they switch, and does a closed-form model bound that cost? (E3)
+\item[RQ4] Does every run deliver the guarantee of its mode, and where do eventual consistency's anomalies
+occur? (all runs)
 \end{description}
 
 \section{Scope and Limitations}
 
 The store keeps data in memory, replicates every key on every replica (no sharding), uses a fixed
-membership of three or five replicas, and does not persist data to disk. All experiments run on one
-machine with each replica pinned to its own processor core; wide-area latency is emulated on the
-connections between replicas rather than measured on a real wide-area network. These choices are
-deliberate: they remove storage and deployment differences so that measured differences can be
-attributed to the replication protocol; Section~\ref{sec:threats} discusses their consequences.
+membership of three replicas and does not persist data to disk. Link delays are fixed (no jitter), clients
+communicate only through the store, and failures and partitions are not studied. All experiments run on one machine with
+each replica pinned to its own processor core; wide-area latency is emulated on the connections between
+replicas rather than measured on a real wide-area network. These choices are deliberate: they remove
+storage and deployment differences so that measured differences can be attributed to the replication
+protocol; Section~\ref{sec:threats} discusses their consequences.
+
+The mid-term prototype also offered a quorum-based strong-consistency mode and the evaluation plan
+included load, partition, cluster-size and key-skew experiments. Those experiments reproduced well-known
+textbook behaviour (a quorum costs one or two round trips; a minority partition is unavailable) and did not
+bear on the question above, so the final study was narrowed to eventual versus causal consistency and the
+three experiments of Chapter~\ref{ch:method}.
 
 \section{Report Organization}
 
-Chapter~2 presents the theory behind the three consistency models and their verification, and
-Chapter~\ref{ch:lit} reviews related work. Chapter~4 describes the methodology and experimental design,
-and Chapter~5 the implementation, including an audit of the mid-term prototype. Chapter~6 presents the
-results of eight experiments, Chapter~7 concludes, and the appendices explain how to reproduce every
-result.
+Chapter~2 presents the theory behind the two consistency models, the triangle-inequality condition and
+the model of moving clients, and Chapter~\ref{ch:lit} reviews related work. Chapter~4 describes the
+methodology and experimental design, and Chapter~5 the implementation, including an audit of the mid-term
+prototype. Chapter~6 presents the results of three experiments, Chapter~7 concludes, and the appendices
+explain how to reproduce every result.

@@ -1,5 +1,7 @@
 name: e0_smoke
-description: Pipeline check — every mode once, short runs, all checkers on.
+description: >
+  Pipeline check: both modes on a triangle-violating topology, with sticky and
+  with moving clients. Short runs; every history fully checked.
 repetitions: 1
 defaults:
   workload: bench/workloads/workload_a.yaml
@@ -7,6 +9,7 @@ defaults:
   warmup: 1s
   duration: 3s
   delay: 2ms
-  linearizability: true
+  topology: asym6
 factors:
-  mode: [eventual, causal, strong]
+  mode: [eventual, causal]
+  switch_every: [0, 16]

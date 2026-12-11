@@ -2,8 +2,8 @@
 \label{ch:lit}
 
 This chapter reviews the work this project builds on and positions it. It is organised around four
-questions: how causal consistency is implemented, how consistency levels have been compared, how
-network topology and client behaviour affect causal consistency, and how consistency is verified.
+questions: how causal consistency is implemented, how its cost has been measured, what is known about
+when causal updates wait and when moving clients pay, and how consistency is verified.
 
 \section{Implementing Causal Consistency}
 
@@ -12,112 +12,132 @@ causal consistency with convergence (causal+). Each written value carries the ke
 on, and a remote data centre makes the value visible only after checking that those dependencies are
 present locally. COPS showed that causal consistency is practical at scale; its explicit, per-key
 dependency lists, however, grow with the number of values a client has read, which later systems
-sought to compress.
+sought to compress. Mahajan et al.~\cite{mahajan2011cac} proved the bound behind this choice of model: in an
+always-available, one-way convergent system no consistency stronger than real-time causal consistency can
+be provided, and real-time causal consistency can be.
 
 Cure~\cite{akkoorath2016cure} provides transactional causal consistency using a vector with one entry
 per data centre: a remote update becomes visible once the local data centre has received everything the
-vector names. The Cure evaluation compared its protocol with eventual consistency and other causal
-designs implemented in the same system. Roohitavaf et al.'s CausalSpartan~\cite{roohitavaf2017causalspartan}
-builds causal consistency on Hybrid Logical Clocks~\cite{kulkarni2014logical} instead of synchronized
-physical clocks, which makes the protocol robust to clock skew. The causal mode of this project follows
-this line: HLC timestamps, one dependency entry per replica, and a delivery buffer that holds updates
-until their dependencies are applied (Section~\ref{sec:theory-causal}).
+vector names. Roohitavaf et al.'s CausalSpartan~\cite{roohitavaf2017causalspartan} builds causal
+consistency on Hybrid Logical Clocks~\cite{kulkarni2014logical} instead of synchronized physical clocks,
+which makes the protocol robust to clock skew. The causal mode of this project follows this line: HLC
+timestamps, one dependency entry per replica, and a delivery buffer that holds updates until their
+dependencies are applied (Section~\ref{sec:theory-causal}).
 
-\section{Comparing Consistency Levels}
+\section{Measuring the Cost of Causal Consistency}
 
-\textbf{Several levels over one replication scheme.} Pileus~\cite{terry2013pileus} lets applications
-choose among strong, causal, bounded-staleness, read-my-writes, monotonic and eventual reads through
-consistency-based service level agreements. All levels are served by one primary-backup replication
-scheme; they differ in which replica may answer a read, and the evaluation reports read latency per
-level under a YCSB workload. Quelea~\cite{sivaramakrishnan2015quelea} lets programmers declare the
-consistency each operation needs and enforces eventual, causal and strong contracts in a layer above
-Cassandra; its evaluation reports, for example, 162\% higher latency and 52\% lower throughput for
-strong than for eventual operations at 512 clients. These systems show that comparing levels on one
-platform is valuable. They do not, however, compare \emph{distinct} replication protocols---a quorum
-protocol against a causal-delivery protocol against asynchronous replication---and neither checks
-from the observed histories which guarantee was delivered.
+Several systems compare eventual and causal consistency within one codebase, so that differences can be
+attributed to the protocol. DKVF~\cite{roohitavaf2018dkvf} is a Java framework in which protocol designers
+write only the consistency logic; its authors benchmarked eventual consistency alongside three causal
+protocols (COPS, GentleRain and CausalSpartan). Cure's evaluation~\cite{akkoorath2016cure} compares its
+protocol with eventual consistency and other causal designs implemented in the same system. Jiang et al.'s
+TCCStore~\cite{jiang2023tunable} implements eventual consistency, individual session guarantees and causal
+consistency in one store and reports that, under 25\% remote traffic, causal consistency required up to
+40\% higher latency and 23\% lower throughput than the individual session guarantees. Didona et
+al.~\cite{didona2018causal} identify a further cost: read-only transactions that are latency-optimal impose an
+overhead on writes that grows linearly with the number of clients, so their Contrarian protocol gives up
+latency optimality to avoid it---a cost of transactional reads that our single-key store does not incur.
+Systems that expose several levels over one replication scheme, such as Pileus~\cite{terry2013pileus} and
+Quelea~\cite{sivaramakrishnan2015quelea}, report the relative cost of their levels, and benchmarks across
+database engines report the cost of their stronger consistency configurations~\cite{ferreira2025benchmarking}.
 
-\textbf{Two tiers in one codebase.} DKVF~\cite{roohitavaf2018dkvf} is a Java framework in which protocol
-designers write only the consistency logic; its authors implemented and benchmarked eventual
-consistency alongside three causal protocols (COPS, GentleRain and CausalSpartan), with no strong
-mode. Jiang et al.'s TCCStore~\cite{jiang2023tunable} implements eventual consistency, individual session
-guarantees and causal consistency in one store and reports that, under 25\% remote traffic, causal
-consistency required up to 40\% higher latency and 23\% lower throughput than its tuned session
-guarantees. UniStore~\cite{bravo2021unistore} combines causal and strongly consistent transactions in
-one fault-tolerant system and compares the two, without an eventual tier. Each of these isolates the
-protocol by sharing a codebase, but covers only two neighbouring tiers.
+These studies vary load, data locality, the number of data centres or the protocol; they report cost under
+given network conditions rather than varying the delay matrix to find the condition under which dependency
+waiting appears, and they do not analyse the triangle structure of the delays between their sites. Cure's
+evaluation, for example, places its data centres 50~ms apart~\cite{akkoorath2016cure}, a topology on which
+the triangle inequality holds by construction.
 
-\textbf{Benchmarks across engines and frameworks.} Ferreira et al.~\cite{ferreira2025benchmarking} used
-YCSB to compare weak and strong consistency settings within Cassandra, MongoDB and Redis in a
-multi-region cloud deployment, reporting, for instance, that Cassandra's throughput falls by up to 95\%
-under strong consistency. Because each engine offers its own, non-equivalent set of levels, the study
-cannot place a causal protocol between eventual and strong on a common implementation. Paxi
-by Ailijiang et al.~\cite{ailijiang2019paxi} is a Go framework for comparing strongly consistent
-replication protocols (Paxos variants, among others); it checks linearizability at the end of each
-benchmark, but implements no causal protocol.
+\section{When Causal Updates Wait}
 
-\section{Network Topology, Client Mobility and Causal Visibility}
+How long a causal update waits depends on the network. Adelstein and Singhal~\cite{adelstein1995realtime},
+studying causal ordering for multimedia streams, and Schwarz and Mattern~\cite{schwarz1994holygrail},
+surveying causal \emph{message delivery}, described computations in which direct communication between two
+processes is always faster than indirect communication through others---a ``triangle inequality'' under
+which causal order is preserved without delaying messages. Saturn~\cite{bravo2017saturn} defines the optimal
+time at which an update can become visible at a remote data centre in terms of the paths taken by its
+dependencies. Its Definition~1 makes this precise: the optimal visibility time of an update at a data centre
+is the later of its own arrival and the optimal visibility times of its causal predecessors there---a rule
+that delays an update beyond its arrival only if some predecessor reaches that data centre later, along a
+slower path. Lima et al.~\cite{lima2023efficient} meet the same condition from the client's side: with one
+source and one replica (Ireland and S\~ao Paulo) of S3, DynamoDB and MongoDB, a client notified out of band
+by a writer may not yet find the object at its nearby replica, because the triangle inequality need not hold
+for message and replication delays; they propose client read strategies that trade latency against the
+number of read requests, and note that human-paced interaction usually leaves time for replication to
+complete. Their study does not compare causal with eventual replication, measure server-side buffering, or
+vary the delays. Spirovska et al.'s optimistic causal consistency (POCC)~\cite{spirovska2017pocc} observes that
+replication usually delivers an update's dependencies before the update itself, so servers rarely need to
+wait, and designs a protocol that exploits this; the triangle condition explains when that observation
+holds.
 
-How long a causal update waits depends on the network and on the clients. Mattern and
-F\"unfrocken~\cite{mattern1995nonblocking}, studying causal \emph{message delivery}, described computations in
-which direct communication between two processes is always faster than indirect communication
-through others---a ``triangle inequality'' under which causal order is preserved without delaying
-messages. Saturn~\cite{bravo2017saturn} defines the optimal time at which an update can become visible
-at a remote data centre in terms of the paths taken by its dependencies, and supports clients that
-migrate between data centres. Spirovska et al.'s optimistic causal consistency (POCC)~\cite{spirovska2017pocc}
-observes that replication usually delivers an update's dependencies before the update itself, so
-servers rarely need to wait, and designs a protocol that exploits this. None of these works states or
-measures, for a causally consistent key-value store, \emph{when} the dependency wait occurs; Experiment
-E8 does so (Section~\ref{sec:theory-triangle}). Such conditions matter in practice: Xu et
-al.~\cite{xu2026performant} report that 28--57\% of node pairs in measured cloud latency data violate
-the triangle inequality.
+Triangle-inequality violations are not exotic. Lumezanu et al.~\cite{lumezanu2009triangle} measured them
+widely in Internet latencies, and Xu et al.~\cite{xu2026performant} report that 28--57\% of node pairs in
+three wide-area latency datasets, two of them cloud inter-region measurements, violate the triangle
+inequality. These are network latencies; whether a replicated store sees the violation depends on its
+replication delays, which add queueing and processing to the network delay~\cite{lima2023efficient}, and on
+how fresh its clients' dependencies are. The condition therefore can matter for real geo-replicated
+deployments, but we found no study that sweeps a key-value store's delay matrix across the
+threshold, measures dependency waiting and the eventual-consistency anomalies on either side of it, or
+predicts how much waiting a given topology and workload will cause. Experiment~E2 does so.
+
+\section{Clients that Move Between Replicas}
 
 Bailis et al.'s analysis of highly available transactions~\cite{bailis2013hat} shows that read-your-writes,
 and therefore causal consistency, can be guaranteed with high availability only if clients are
-\emph{sticky}---that is, keep talking to the same replica. This qualitative result predicts that
-moving clients between replicas is expensive for causal consistency; Experiment E3 quantifies the
-cost against both eventual and strong consistency on one stack.
+\emph{sticky}---that is, keep talking to the same replica. Several systems measure what moving costs.
+Saturn~\cite{bravo2017saturn} varies the share of remote reads, each of which requires the client to attach
+to a remote data centre, from 0 to 40\% and reports that the throughput of GentleRain and Cure falls as the
+share grows; Gesto~\cite{afonso2020gesto} measures the latency of client migrations; and
+TCCStore~\cite{jiang2023tunable} compares causal and session guarantees with 0\% and 25\% remote traffic.
+These measurements fix the share of moving operations, or vary it over a narrow range; they do not relate the
+cost to how \emph{often} a client moves over a wide range, which decides whether, for example, a load
+balancer that reassigns clients every few seconds is a problem. Experiment~E3 measures this relationship and compares it with a closed-form bound
+(Section~\ref{sec:theory-switch}).
 
 \section{Verifying Consistency}
 
 Bouajjani et al.~\cite{bouajjani2017verifying} showed that, for histories in which every written value is
 unique, causal consistency can be checked in polynomial time by searching for a small set of bad
-patterns; this project implements that check. Porcupine~\cite{athalye2017porcupine} is a widely used
-linearizability checker written in Go, which this project uses for strong mode. Probabilistically
-Bounded Staleness~\cite{bailis2012pbs} provides the staleness measures (k- and t-staleness) used to
-quantify how out of date the weaker modes' reads are. Hoefler and Belli~\cite{hoefler2015scientific}
-give rules for reporting performance results---repetitions, confidence intervals and appropriate
-statistical tests---which the analysis in Chapter~6 follows.
+patterns; this project implements that check, together with session-guarantee checks~\cite{terry1994session}
+and the staleness measures of Probabilistically Bounded Staleness~\cite{bailis2012pbs}. Benchmark frameworks
+rarely check what they deliver: Paxi~\cite{ailijiang2019paxi} checks linearizability for strongly consistent
+protocols, and the eventual-versus-causal comparisons above do not report history checks. Hoefler and
+Belli~\cite{hoefler2015scientific} give rules for reporting performance results---repetitions, confidence
+intervals and appropriate statistical tests---which the analysis in Chapter~6 follows.
 
 \section{Summary and Research Gap}
 
-Table~\ref{tab:litcompare} summarises the closest work. Prior systems either expose several
-consistency levels over one replication scheme (Pileus, Quelea), compare two neighbouring tiers in one
-codebase (DKVF, Cure, TCCStore, UniStore), compare levels across different engines (Ferreira et al.),
-or check linearizability without a causal protocol (Paxi). To our knowledge, no study benchmarks
-distinct eventual, causal-delivery and quorum-linearizable protocols over a shared stack while
-verifying every run against each consistency model; and the condition that decides when causal
-key-value stores must wait for dependencies has not been stated and measured. This project addresses
-both gaps.
+Table~\ref{tab:litcompare} summarises the closest work. The triangle-inequality condition is known from
+causal message delivery~\cite{adelstein1995realtime,schwarz1994holygrail}, it underlies Saturn's optimal
+visibility time~\cite{bravo2017saturn}, and Lima et al.\ meet it between replicas of commercial
+stores~\cite{lima2023efficient}; the need for sticky clients is known qualitatively~\cite{bailis2013hat};
+the cost of moving has been measured at fixed shares of moving operations; and eventual and causal protocols
+have been compared on shared codebases. What we did not find is a study that, for a causally consistent
+key-value store, measures dependency waiting across the triangle-inequality threshold with an
+eventual-consistency control, checks a replay of every recorded history against the waiting actually
+observed and predicts it from eventual-mode histories, and measures how the cost of moving clients depends
+on switching frequency over a wide range---with the complete history of every run checked. The first is new
+as far as our search found; the second and third are partly covered by the work above. This is the gap the
+project addresses. A search, however careful, cannot prove that no such study exists.
 
 \begin{table}[!htbp]
 \centering
 \footnotesize
 \caption{Closest related work compared with this project}
 \label{tab:litcompare}
-\begin{tabular}{@{}L{3.2cm}L{3.1cm}L{2.2cm}L{2.0cm}L{2.5cm}@{}}
+\begin{tabular}{@{}L{3.0cm}L{2.6cm}L{2.3cm}L{2.2cm}L{2.0cm}L{1.6cm}@{}}
 \toprule
-Work & Levels compared & Shared implementation & Distinct protocols & Checks delivered guarantee \\
+Work & Models compared & Varies delay matrix across the triangle & Predicts waiting & Varies switching frequency & Checks histories \\
 \midrule
-Pileus~\cite{terry2013pileus} & strong, causal, eventual + 3 more & yes & no (one scheme) & no \\
-Quelea~\cite{sivaramakrishnan2015quelea} & eventual, causal, strong & yes (layer on Cassandra) & no & no \\
-DKVF~\cite{roohitavaf2018dkvf} & eventual, 3 causal protocols & yes & yes & no \\
-Cure~\cite{akkoorath2016cure} & eventual, causal variants & yes & yes & no \\
-TCCStore~\cite{jiang2023tunable} & eventual, session, causal & yes & yes & no \\
-UniStore~\cite{bravo2021unistore} & causal, strong & yes & yes & no \\
-Ferreira et al.~\cite{ferreira2025benchmarking} & weak vs.\ strong per engine & no (3 engines) & -- & no \\
-Paxi~\cite{ailijiang2019paxi} & strong protocols & yes & yes & linearizability only \\
-\textbf{This project} & \textbf{eventual, causal, strong} & \textbf{yes} & \textbf{yes} & \textbf{all three models, every run} \\
+Adelstein \& Singhal~\cite{adelstein1995realtime}; Schwarz \& Mattern~\cite{schwarz1994holygrail} & causal message delivery & condition stated & -- & -- & -- \\
+Saturn~\cite{bravo2017saturn} & causal (metadata service) & one link varied (tree visibility) & optimal visibility (definition) & remote reads 0--40\% & no \\
+Lima et al.~\cite{lima2023efficient} & client-side causal reads & out-of-band path, 2 replicas & no & no & no \\
+Gesto~\cite{afonso2020gesto} & causal (edge) & no & no & migration latency & no \\
+POCC~\cite{spirovska2017pocc} & optimistic vs.\ pessimistic causal & no & no & no & no \\
+DKVF~\cite{roohitavaf2018dkvf} & eventual, 3 causal protocols & no & no & no & no \\
+Cure~\cite{akkoorath2016cure} & eventual, causal variants & no & no & no & no \\
+TCCStore~\cite{jiang2023tunable} & eventual, session, causal & no & no & 0\% vs.\ 25\% remote & no \\
+HAT~\cite{bailis2013hat} & availability analysis & -- & -- & stickiness (qualitative) & -- \\
+\textbf{This project} & \textbf{eventual, causal} & \textbf{yes ($k$ = 1--6)} & \textbf{yes (replay of every run)} & \textbf{yes ($n$ = 1--1{,}024)} & \textbf{every run, in full} \\
 \bottomrule
 \end{tabular}
 \end{table}

@@ -85,32 +85,3 @@ func TestJitterPreservesOrder(t *testing.T) {
 		}
 	}
 }
-
-func TestPartitionHoldsThenDelivers(t *testing.T) {
-	addr := echoServer(t)
-	l := NewLink(0, 0, 1)
-	c := dial(t, l, addr)
-	r := bufio.NewReader(c)
-
-	l.Block()
-	fmt.Fprintf(c, "held\n")
-	got := make(chan string, 1)
-	go func() {
-		line, _ := r.ReadString('\n')
-		got <- line
-	}()
-	select {
-	case line := <-got:
-		t.Fatalf("delivered %q across a partition", line)
-	case <-time.After(100 * time.Millisecond):
-	}
-	l.Unblock()
-	select {
-	case line := <-got:
-		if line != "held\n" {
-			t.Fatalf("bad echo %q", line)
-		}
-	case <-time.After(time.Second):
-		t.Fatal("message not delivered after heal")
-	}
-}

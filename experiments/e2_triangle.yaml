@@ -1,0 +1,22 @@
+name: e2_triangle
+description: >
+  The main experiment. The link between replicas 1 and 3 is k times slower than
+  the other two links (10 ms one-way). The triangle inequality d13 <= d12 + d23
+  holds for k <= 2 and is violated for k > 2. Prediction (package predict):
+  with sticky clients, no update can overtake a dependency for k <= 2, so
+  causal buffering and eventual-mode causal anomalies are zero; for k > 2 the
+  share of overtaking deliveries rises with k toward the topology's ceiling of
+  1/3 (two of the six origin-destination pairs). Jitter is 0 so the threshold
+  is sharp. Histories of the first repetition are saved for re-checking.
+repetitions: 5
+defaults:
+  threads: 32
+  warmup: 3s
+  duration: 15s
+  delay: 10ms
+  switch_every: 0
+  workload: bench/workloads/workload_a.yaml
+  save_history: true
+factors:
+  mode: [eventual, causal]
+  topology: [asym1, asym1.5, asym1.75, asym2, asym2.25, asym2.5, asym3, asym4, asym6]

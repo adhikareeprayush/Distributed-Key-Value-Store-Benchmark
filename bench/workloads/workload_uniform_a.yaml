@@ -1,7 +1,0 @@
-# Workload A with uniform keys: skew ablation.
-name: workload_uniform_a
-record_count: 1000
-read_proportion: 0.5
-update_proportion: 0.5
-field_length: 100
-request_distribution: uniform

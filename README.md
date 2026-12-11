@@ -1,114 +1,110 @@
-# TriConsist — eventual, causal and strong consistency on one stack
+# TriConsist — when is causal consistency free?
 
-A replicated in-memory key-value store in Go in which three consistency protocols share
-one storage layer, one gRPC transport, one client API and one YCSB-style driver:
+A replicated in-memory key-value store in Go in which an **eventual** and a **causal**
+replication protocol share one storage layer, one gRPC transport, one client API, one
+YCSB-style driver and one emulated network, built to answer one question: *when does causal
+consistency cost anything?*
 
 | Mode | Protocol | Guarantee |
 |---|---|---|
-| `eventual` | write locally, stream to peers asynchronously, last-writer-wins on HLC versions | eventual consistency |
-| `causal` | per-client causal context, dependency vectors, causal delivery buffer | causal+ (causal + convergence) |
-| `strong` | multi-writer ABD: quorum writes (2 round trips), quorum reads with write-back | linearizability |
+| `eventual` | write locally, stream to peers asynchronously (FIFO), last-writer-wins on HLC versions | eventual consistency |
+| `causal` | per-client causal context, dependency vectors, causal delivery buffer, wait for moving clients | causal+ |
 
-Every benchmark run records the client history and **checks it** for linearizability
-(Porcupine), causal consistency, session guarantees and staleness, so each performance
-number comes with the guarantee that was actually delivered.
+Findings the experiments test (numbers in `results/<campaign>/REPORT.md`):
+
+1. With **sticky clients**, causal consistency costs a few percent of throughput — and updates
+   wait for dependencies **only if the delay matrix violates the triangle inequality** (some
+   direct link slower than a two-hop path), however large the delays are.
+2. How many updates then wait is **predicted without fitted parameters** by replaying each
+   run's history with the configured delays (`internal/predict`), and bounded by the share of
+   origin–destination pairs that violate the inequality.
+3. **Moving clients** wait about one link delay per switch; the cost depends on how often they
+   switch (≈ `C / (L0 + d̄/n)`), and is small unless they switch every few hundred operations or
+   more often.
+4. The **complete history of every run** is checked for causal consistency and session
+   guarantees; eventual mode is the negative control.
 
 Major project, BCT, IOE Purwanchal Campus — Prayush Adhikari, Rajesh Thapa, Riva Koirala,
-Sagar Mainali.
-
-- **Plan, literature position, experiments, venues, schedule:** [docs/RESEARCH_PLAN.md](docs/RESEARCH_PLAN.md)
-- **Protocol and measurement design:** [docs/DESIGN.md](docs/DESIGN.md)
-- **What changed since the mid-term and why:** [docs/RESEARCH_PLAN.md §2](docs/RESEARCH_PLAN.md) and [_legacy/README.md](_legacy/README.md)
+Sagar Mainali. Plan and scope: [docs/RESEARCH_PLAN.md](docs/RESEARCH_PLAN.md); design:
+[docs/DESIGN.md](docs/DESIGN.md); response to the review:
+[docs/REVIEW_RESPONSE.md](docs/REVIEW_RESPONSE.md). The earlier three-mode version (with a
+strong ABD mode and experiments E1–E8) is git tag `pre-refocus`.
 
 ## Quick start
 
 Requirements: Go ≥ 1.25, Linux (for `taskset` core pinning), Python 3 with numpy, scipy,
-pandas and matplotlib for the analysis.
+pandas and matplotlib (the scripts find a suitable `python3`, or set `PYTHON=`).
 
 ```bash
-go test ./...                       # unit, integration and end-to-end consistency tests
-scripts/e2e_test.sh                 # + one verified run per mode through the real runner
-
-go build -o bin/node ./cmd/node && go build -o bin/runner ./cmd/runner
-bin/runner -spec experiments/e0_smoke.yaml    # 3 short runs, results/e0_smoke/
+go test ./...                 # unit, integration, consistency and replay tests
+scripts/e2e_test.sh           # + the smoke experiment through the real runner (~2 min)
 ```
 
-Run the experiment campaign and build the report (figures, LaTeX/Markdown tables,
-`REPORT.md`):
+Run the campaign (320 runs, ≈ 2.5 h) and update the report and the paper:
 
 ```bash
-PILOT=1 scripts/run_experiments.sh   # 1 repetition, short runs (~40 min) -> results/pilot-latest/
-scripts/run_experiments.sh           # full campaign E1–E7 (~8.5 h)     -> results/latest/
-scripts/run_experiments.sh e8        # selected experiments only; runs are resumable
-scripts/freeze_results.sh campaign-<date>   # freeze results/latest, checksums, archives
-python3 analysis/report.py results/campaign-2026-10-06   # rebuild figures/tables/REPORT.md
+sudo scripts/prepare_machine.sh                 # governor, boost off, clock cap, stop daemons
+scripts/run_experiments.sh                      # -> results/latest/ (resumable); refuses a noisy machine
+sudo scripts/restore_machine.sh                 # undo the machine settings
+scripts/freeze_results.sh campaign-$(date +%F)  # freeze, checksums, archive + source snapshot
+scripts/publish.sh results/campaign-<date>        # figures, tables, numbers -> report + paper
 ```
 
-**Current results:** `results/campaign-2026-10-06/` (E1–E7, 1 080 runs) — start with its
-`REPORT.md` and `CAMPAIGN.md`; summary in [docs/RESEARCH_PLAN.md §11](docs/RESEARCH_PLAN.md).
+`prepare_machine.sh` stops daemons that change CPU settings (power-profiles-daemon, tuned, …) and
+services that restart in a loop, sets the `performance` governor on every CPU, turns boost off
+and caps the clock at 2.8 GHz (`FREQ_CAP_MHZ`) so a hot laptop cannot throttle mid-campaign; it
+saves what it changed for `restore_machine.sh`. `run_experiments.sh` refuses to start a citable
+campaign if any of that is not in place, or audio/video is playing, the load average is above 2
+or the machine is on battery (`NOISY_OK=1` overrides). It warms the machine up with 18
+discarded runs; every run records other programs' CPU use, the governors of all CPUs, the clock
+limit, the cores' frequency and the peak temperature, and `REPORT.md` flags unstable or
+throttled runs. Leave the machine alone while it runs.
 
-Before a full campaign: plug in AC power, close other programs, and if possible set the
-CPU governor to `performance` (`sudo cpupower frequency-set -g performance`); the governor
-is recorded in each campaign's `manifest.json`.
+`PILOT=1 scripts/run_experiments.sh` runs 1 repetition of short runs (≈ 15 min) into
+`results/pilot-latest/` to test the pipeline; pilot numbers are not citable and the
+documents show a red banner while they contain them.
 
-### Manual cluster
+## Experiments
 
-```bash
-# three local replicas (or: MODE=causal DELAY=5ms docker compose up --build -d)
-for i in 1 2 3; do
-  bin/node --id=$i --mode=causal --delay=5ms --admin=localhost:6005$i \
-    --cluster=1=localhost:50051,2=localhost:50052,3=localhost:50053 &
-done
-go build -o bin/bench ./cmd/bench && bin/bench -mode=causal -threads=16 -duration=10s -verify
-go build -o bin/checker ./cmd/checker && bin/checker -admins=localhost:60051,localhost:60052,localhost:60053
-curl -s localhost:60051/metrics | head            # replica metrics
-curl -s -X POST 'localhost:60053/partition?peers=1,2'   # isolate replica 3 (needs --netem or a delay)
-```
+| Spec | Question | Factors | Runs |
+|---|---|---|---|
+| `e1_topology` | sticky-client cost; delay size vs triangle inequality | mode × {uniform 10 ms, geo3 34/37/62 ms, asym6} × workload {B, A, W} | 90 |
+| `e2_triangle` | the threshold, and the prediction | mode × slow-link factor k ∈ {1 … 6} (link 1–3 = k × 10 ms) | 90 |
+| `e3_switching` | cost of moving clients vs how often they move | mode × {uniform, geo3} × switch every n ∈ {1, 4, 16, 64, 256, 1024, never} | 140 |
+| `e0_smoke` | pipeline check | mode × {sticky, switch every 16} on asym6 | 4 |
 
 ## Repository layout
 
 | Path | Contents |
 |---|---|
-| `cmd/node` | replica process (`--id --mode --cluster --admin --delay --jitter --link-delay --netem --clock-skew`) |
-| `cmd/runner` | experiment runner: spec → randomized runs → process clusters → results |
-| `cmd/bench`, `cmd/verify`, `cmd/checker` | manual load generator, history checker, convergence checker |
+| `cmd/node` | replica process (`--id --mode --cluster --admin --delay --jitter --link-delay`) |
+| `cmd/runner` | experiment runner: spec → randomized runs → process clusters → checked + replayed results |
+| `cmd/verify` | re-check a saved history |
 | `internal/hlc` | hybrid logical clock with node-id tie-breaker |
 | `internal/store` | sharded last-writer-wins store |
-| `internal/replication` | eventual / causal / ABD protocols, reliable FIFO outbox |
+| `internal/replication` | eventual and causal protocols, reliable FIFO outbox |
 | `internal/buffer` | causal delivery buffer (version vector, per-origin queues) |
 | `internal/server` | replica wiring, gRPC services, admin HTTP |
-| `internal/netem` | user-space link emulation (delay, jitter, partitions) |
-| `internal/client` | client library: sessions, affinity, causal context |
+| `internal/netem` | user-space link emulation (per-link one-way delay) |
+| `internal/client` | client library: sessions, causal context, `Move` |
 | `internal/history`, `internal/verify` | operation histories and consistency checkers |
-| `internal/metrics` | HDR-style histograms, per-replica counters |
-| `internal/cluster` | in-process cluster for tests |
-| `internal/runner` | campaign execution, manifest, `runs.csv` |
-| `bench/` | YCSB generators, workloads (`bench/workloads/*.yaml`), driver |
-| `experiments/` | experiment specs E0 (smoke) – E8 |
-| `analysis/` | statistics, figures, tables, report |
-| `docs/` | research plan, design, final-report outline; `docs/reference/` holds the mid-term report |
-| `paper/` | paper draft (`main.tex`) and verified references (`references.bib`) |
-| `scripts/` | `run_experiments.sh`, `freeze_results.sh`, `e2e_test.sh` |
-| `results/` | frozen campaigns, pilots and archives (see below) |
-| `proto/` | gRPC definitions (regenerate: `protoc --go_out=. --go_opt=paths=source_relative --go-grpc_out=. --go-grpc_opt=paths=source_relative proto/*/*.proto`) |
-| `_legacy/` | mid-term code, scripts, docs and results (ignored by Go) |
+| `internal/predict` | replay of a history through the buffer rules; triangle ceiling |
+| `internal/metrics`, `internal/cluster`, `internal/runner` | histograms and counters; in-process test cluster; campaign execution |
+| `bench/` | YCSB generators, workloads (A, B, W), closed-loop driver with switching |
+| `experiments/` | experiment specs |
+| `analysis/report.py` | statistics, figures, tables, `numbers.tex` (every number in the documents), `REPORT.md` |
+| `latex-project-report/` | final report (IOE format); `tables/`, `Graphics/results/`, `numbers.tex` are generated |
+| `paper/` | paper draft (IEEE); `generated/` is written by `report.py --publish` |
+| `results/` | `archives/` (frozen campaigns + source snapshots, incl. the October three-mode data); campaigns; `trial-2026-11-26/` (full campaign on a noisy machine, not citable) |
+| `docs/` | plan, design, review response, mid-term report |
 
 ## Results layout
 
-Each campaign lives in its own frozen directory `results/<name>/`:
-
-| Path | Contents |
-|---|---|
-| `CAMPAIGN.md`, `NOTES.md` | when it ran, environment, code version, anything unusual |
-| `REPORT.md`, `figures/` (PDF + PNG), `tables/` (Markdown + LaTeX) | generated by `analysis/report.py` |
-| `<experiment>/runs.csv` | one row per run, ~80 columns |
-| `<experiment>/manifest.json`, `spec.yaml` | machine, kernel, Go, governor, git commit; the spec used |
-| `<experiment>/runs/<id>/` | `summary.json` (all metrics and histograms), node logs; E4 also `history.jsonl.gz` and a Porcupine visualisation of a non-linearizable key |
-| `SHA256SUMS` | checksums of every file |
-
-`results/archives/<name>.tar.gz` holds the complete campaign (raw data included) and
-`<name>-source.tar.gz` the exact source tree that produced it — upload both to Zenodo for a
-citable DOI. Git tracks the small files of frozen campaigns; per-run directories, archives,
+Each frozen campaign `results/<name>/` holds `CAMPAIGN.md` (environment, code version),
+`REPORT.md`, `figures/`, `tables/`, `numbers.tex`, and per experiment `runs.csv` (one row per
+run), `manifest.json`, `spec.yaml` and `runs/<id>/summary.json` (all metrics, the check
+report and the replay prediction); E2's first repetition also keeps `history.jsonl.gz`.
+`SHA256SUMS` covers every file. Git tracks the small files; per-run directories, archives,
 `results/latest/` and pilots are ignored.
 
 ## Testing
@@ -118,8 +114,9 @@ citable DOI. Git tracks the small files of frozen campaigns; per-run directories
 | `internal/hlc` | HLC rules incl. the receive case fixed after the mid-term; property test with clock skew |
 | `internal/store` | LWW convergence under any delivery order; node-id tie-break |
 | `internal/buffer` | causal delivery: holds, FIFO per origin, transitive chains; randomized causal-closure test |
-| `internal/netem` | RTT = 2 × one-way delay; ordering under jitter; partitions hold then deliver |
-| `internal/cluster` | per-mode behaviour on a live cluster: deletes, stale reads only in weak modes, the causal anomaly in eventual but not causal, read-your-writes across replicas, partition availability, convergence after heal |
-| `internal/verify` | every checker on hand-built anomalous histories; end-to-end: strong histories linearizable, causal histories free of causal violations, eventual histories not |
-| `bench` | YCSB Zipf generator matches Zipf's law and the YCSB constant; driver end-to-end in every mode |
-| `internal/runner` | every experiment spec expands; topologies; partition specs |
+| `internal/netem` | RTT = 2 × one-way delay; ordering under jitter |
+| `internal/cluster` | replication, deletes and convergence; the causal anomaly in eventual but not causal mode on a triangle-violating topology; read-your-writes for a moving client; `Move` |
+| `internal/verify` | every checker on hand-built anomalous histories; end to end: causal histories clean, eventual not |
+| `internal/predict` | ceiling; overtaking on both sides of the threshold; head-of-line blocking; session wait after a move |
+| `bench` | YCSB Zipf generator; driver end to end in both modes with switching clients |
+| `internal/runner` | every spec expands; topologies (geo3 satisfies the triangle inequality); mode validation |

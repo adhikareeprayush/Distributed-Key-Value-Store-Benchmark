@@ -8,6 +8,7 @@ bin/
 results/**/runs/
 results/latest/
 results/pilot*/
+results/trial*/
 results/archives/
 results/**/campaign.log
 
@@ -21,3 +22,6 @@ __pycache__/
 *.swp
 .DS_Store
 guide/
+
+# scripts/prepare_machine.sh saves the settings it changed here
+.machine-state

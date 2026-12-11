@@ -16,8 +16,8 @@ import (
 //	t-staleness  how long the oldest of them had been complete when r started
 //
 // These follow Bailis et al.'s probabilistically bounded staleness (PBS,
-// VLDB 2012) and Golab et al.'s Δ-atomicity. A linearizable store has no stale
-// reads, so stale reads in strong mode would prove a violation.
+// VLDB 2012) and Golab et al.'s Δ-atomicity. Neither mode promises recency, so
+// stale reads are expected in both; they show what causal consistency does not buy.
 type StalenessReport struct {
 	EligibleReads int              `json:"eligible_reads"` // reads preceded by at least one completed write
 	StaleReads    int              `json:"stale_reads"`

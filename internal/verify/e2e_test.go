@@ -11,11 +11,11 @@ import (
 	"github.com/adhikareeprayush/kv-store/internal/verify"
 )
 
-// TestModesDeliverExactlyTheirGuarantees runs the same workload against each
-// mode over asymmetric emulated links and checks the recorded histories:
-// every mode must satisfy its own model, and the weaker modes must exhibit the
-// anomalies the stronger checks catch (negative controls — otherwise the
-// checkers would not be discriminating).
+// TestModesDeliverExactlyTheirGuarantees runs the same workload against both
+// modes over emulated links that violate the triangle inequality and checks
+// the recorded histories: causal mode must be free of causal and session
+// violations, and eventual mode must exhibit the anomalies (negative control —
+// otherwise the checkers would not be discriminating).
 func TestModesDeliverExactlyTheirGuarantees(t *testing.T) {
 	if testing.Short() {
 		t.Skip("end-to-end consistency test")
@@ -29,7 +29,7 @@ func TestModesDeliverExactlyTheirGuarantees(t *testing.T) {
 	w := bench.Workload{Name: "e2e", RecordCount: 20, ReadProportion: 0.5, UpdateProportion: 0.25, RMWProportion: 0.25,
 		FieldLength: 32, RequestDistribution: "zipfian", ZipfianConstant: 0.99, KeyPrefix: "k"}
 
-	for _, mode := range []string{"eventual", "causal", "strong"} {
+	for _, mode := range []string{"eventual", "causal"} {
 		t.Run(mode, func(t *testing.T) {
 			c, err := cluster.Start(cluster.Options{N: 3, Mode: mode, Delay: delay, Jitter: time.Millisecond, Seed: 7})
 			if err != nil {
@@ -55,24 +55,20 @@ func TestModesDeliverExactlyTheirGuarantees(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			rep := verify.Check(append(load, res.History...), verify.Options{Linearizability: true})
-			t.Logf("%s: ops=%d causal=%+v stale=%d/%d lin=%+v ryw=%d mr=%d", mode, rep.Ops,
+			rep := verify.Check(append(load, res.History...), verify.Options{})
+			t.Logf("%s: ops=%d causal=%+v stale=%d/%d ryw=%d mr=%d", mode, rep.Ops,
 				rep.Causal.Violations, rep.Staleness.StaleReads, rep.Staleness.EligibleReads,
-				*rep.Linearizability, rep.Session.RYWViolations, rep.Session.MRViolations)
+				rep.Session.RYWViolations, rep.Session.MRViolations)
 
 			if rep.Causal.ThinAirReads != 0 || rep.Causal.CyclicCOOps != 0 {
 				t.Fatalf("impossible anomalies: %+v", rep.Causal)
 			}
 			switch mode {
-			case "strong":
-				if !rep.Linearizability.Linearizable || rep.Staleness.StaleReads != 0 || rep.Causal.Violations != 0 {
-					t.Fatalf("strong mode is not linearizable: %+v", rep)
-				}
 			case "causal":
 				if rep.Causal.Violations != 0 || rep.Session.RYWViolations != 0 || rep.Session.MRViolations != 0 {
 					t.Fatalf("causal mode violated causality: %+v", rep.Causal)
 				}
-				if rep.Staleness.StaleReads == 0 || rep.Linearizability.Illegal == 0 {
+				if rep.Staleness.StaleReads == 0 {
 					t.Fatalf("causal mode should still show stale reads under 25ms links")
 				}
 			case "eventual":

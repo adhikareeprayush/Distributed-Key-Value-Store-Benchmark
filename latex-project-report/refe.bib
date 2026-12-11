@@ -1,7 +1,9 @@
 % Bibliography of the final report.
-% Every entry is cited in the text. DOIs were checked against Crossref on 2026-10-06
-% (see the verification note in docs/RESEARCH_PLAN.md); entries without a DOI are
-% software or have no DOI.
+% BibTeX prints only the entries cited in the text; a few entries are kept for reference and
+% are not cited (attiya1995sharing, athalye2017porcupine, bravo2021unistore,
+% mattern1995nonblocking). DOIs were checked against Crossref on 2026-10-06 and again on
+% 2026-11-28 (docs/defense/research-notes.md section 4); entries without a DOI are software,
+% technical reports or have no DOI.
 
 % ─── Foundations (Chapter 2) ────────────────────────────────────────────────
 
@@ -164,8 +166,8 @@
 @inproceedings{jiang2023tunable,
   author    = {Xue Jiang and Hengfeng Wei and Yu Huang},
   title     = {Tunable Causal Consistency: Specification and Implementation},
-  booktitle = {Proceedings of the IEEE 28th International Conference on Parallel and Distributed Systems (ICPADS 2022)},
-  pages     = {169--176}, year = {2023},
+  booktitle = {Proceedings of the IEEE 28th International Conference on Parallel and Distributed Systems (ICPADS)},
+  pages     = {169--176}, year = {2022},
   doi       = {10.1109/ICPADS56603.2022.00030}
 }
 
@@ -210,11 +212,16 @@
 
 % ─── Network topology and causal order (Chapter 3) ───────────────────────────
 
+% Not cited at present: its content (pp. 197-213) could not be checked (closed access; the
+% abstract describes sender buffering and does not mention the triangle inequality). Cite it
+% again only after reading it; schwarz1994holygrail states the condition explicitly.
 @inproceedings{mattern1995nonblocking,
   author    = {Friedemann Mattern and Stefan F{\"u}nfrocken},
   title     = {A Non-Blocking Lightweight Implementation of Causal Order Message Delivery},
   booktitle = {Theory and Practice in Distributed Systems},
+  editor    = {Kenneth P. Birman and Friedemann Mattern and Andr{\'e} Schiper},
   series    = {Lecture Notes in Computer Science},
+  volume    = {938},
   pages     = {197--213}, year = {1995},
   doi       = {10.1007/3-540-60042-6_14}
 }
@@ -233,4 +240,71 @@
   journal = {Proceedings of the ACM on Management of Data},
   volume  = {4}, number = {1}, pages = {1--28}, year = {2026},
   doi     = {10.1145/3786677}
+}
+
+% ─── Added for the causal-only study ─────────────────────────────────────────
+
+@inproceedings{adelstein1995realtime,
+  author    = {Frank Adelstein and Mukesh Singhal},
+  title     = {Real-Time Causal Message Ordering in Multimedia Systems},
+  booktitle = {Proceedings of the 15th IEEE International Conference on Distributed Computing Systems (ICDCS)},
+  pages     = {36--43}, year = {1995},
+  doi       = {10.1109/ICDCS.1995.500000}
+}
+
+@inproceedings{lumezanu2009triangle,
+  author    = {Cristian Lumezanu and Randy Baden and Neil Spring and Bobby Bhattacharjee},
+  title     = {Triangle Inequality Variations in the {Internet}},
+  booktitle = {Proceedings of the 9th ACM SIGCOMM Internet Measurement Conference (IMC)},
+  pages     = {177--183}, year = {2009},
+  doi       = {10.1145/1644893.1644914}
+}
+
+@article{little1961proof,
+  author  = {John D. C. Little},
+  title   = {A Proof for the Queuing Formula: {$L = \lambda W$}},
+  journal = {Operations Research},
+  volume  = {9}, number = {3}, pages = {383--387}, year = {1961},
+  doi     = {10.1287/opre.9.3.383}
+}
+
+% ─── Added for the defence (2026-11-28; verified in docs/defense/research-notes.md) ──
+
+@article{schwarz1994holygrail,
+  author  = {Reinhard Schwarz and Friedemann Mattern},
+  title   = {Detecting Causal Relationships in Distributed Computations: In Search of the Holy Grail},
+  journal = {Distributed Computing},
+  volume  = {7}, number = {3}, pages = {149--174}, year = {1994},
+  doi     = {10.1007/BF02277859}
+}
+
+@article{lima2023efficient,
+  author  = {Stanley Lima and Filipe Araujo and Miguel de Oliveira Guerreiro and Jaime Correia and Andre Bento and Raul Barbosa},
+  title   = {Efficient Causal Access in Geo-Replicated Storage Systems},
+  journal = {Journal of Grid Computing},
+  volume  = {21}, number = {1}, note = {Article~8}, year = {2023},
+  doi     = {10.1007/s10723-022-09640-z}
+}
+
+@inproceedings{afonso2020gesto,
+  author    = {Nuno Afonso and Manuel Bravo and Lu{\'\i}s Rodrigues},
+  title     = {Combining High Throughput and Low Migration Latency for Consistent Data Storage on the Edge},
+  booktitle = {Proceedings of the 29th International Conference on Computer Communications and Networks (ICCCN)},
+  pages     = {1--11}, year = {2020},
+  doi       = {10.1109/ICCCN49398.2020.9209720}
+}
+
+@techreport{mahajan2011cac,
+  author      = {Prince Mahajan and Lorenzo Alvisi and Mike Dahlin},
+  title       = {Consistency, Availability, and Convergence},
+  institution = {Department of Computer Science, The University of Texas at Austin},
+  number      = {UTCS TR-11-22}, year = {2011}
+}
+
+@article{didona2018causal,
+  author  = {Diego Didona and Rachid Guerraoui and Jingjing Wang and Willy Zwaenepoel},
+  title   = {Causal Consistency and Latency Optimality: Friend or Foe?},
+  journal = {Proceedings of the VLDB Endowment},
+  volume  = {11}, number = {11}, pages = {1618--1632}, year = {2018},
+  doi     = {10.14778/3236187.3236210}
 }

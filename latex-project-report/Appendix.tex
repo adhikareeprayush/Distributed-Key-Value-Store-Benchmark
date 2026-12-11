@@ -9,65 +9,63 @@ All code, experiment specifications and analysis scripts are in the project repo
 need Linux (for core pinning), Go 1.25 or later and Python~3 with NumPy, SciPy, pandas and Matplotlib.
 
 \begin{lstlisting}[language=bash,caption={Building, testing and running the experiments},numbers=none]
-go test ./...                         # unit, integration and consistency tests
-scripts/e2e_test.sh                   # one verified run per mode
-scripts/run_experiments.sh            # experiments E1-E7 (about 6 hours)
-scripts/run_experiments.sh e8         # experiment E8 (about 30 minutes)
-scripts/freeze_results.sh campaign-<date>   # freeze, checksum, archive
-python3 analysis/report.py results/campaign-2026-10-06   # figures
-python3 analysis/final_report_tables.py                  # tables of this report
+go test ./...                          # unit, integration and consistency tests
+scripts/e2e_test.sh                    # smoke experiment through the real runner
+PREFLIGHT_ONLY=1 scripts/run_experiments.sh   # check the machine only (about 10 s)
+scripts/run_experiments.sh             # experiments E1-E3, 320 runs (about 2 h 05 min)
+scripts/run_experiments.sh e3          # E3 only (about 56 min)
+scripts/freeze_results.sh campaign-<date>          # freeze, checksum, archive
+BASE=results/<frozen> scripts/freeze_results.sh <name>   # freeze a partial rerun, reusing the rest
+scripts/publish.sh results/campaign-<date>   # figures, tables, numbers into report and paper
 \end{lstlisting}
 
-The data behind this report are stored in the repository as follows:
-
-\begin{itemize}[leftmargin=1.4em]
-\item \nolinkurl{results/campaign-2026-10-06}: Experiments E1--E7 (1{,}080 runs);
-\item \nolinkurl{results/e8-2026-10-06}: Experiment E8 (90 runs);
-\item \nolinkurl{results/archives}: compressed archives of both campaigns and snapshots of the exact
-source code that produced them.
-\end{itemize}
-
-For every experiment a campaign holds the specification used, a description of the machine, a table
-with one row per run, and per-run directories with all metrics, histograms and replica logs; a file of
-SHA-256 checksums covers every file. The tables in Chapter~\ref{ch:results} are generated from these
-data by the script \nolinkurl{analysis/final_report_tables.py}.
+For every experiment a campaign holds the specification used, a description of the machine, a table with
+one row per run, and per-run directories with all metrics, histograms, replica logs and, for the first
+repetition of E2, the complete history; a file of SHA-256 checksums covers every file. The last command
+regenerates every figure and table of Chapter~\ref{ch:results} and the file \nolinkurl{numbers.tex}, which
+defines every number quoted in this report as a \LaTeX{} macro, and copies them into the report and the
+paper. Saved histories can be re-checked with \nolinkurl{bin/verify -history <file>}.
 
 \chapter{Example Experiment Specification}
 \label{app:spec}
 
 Each experiment is described by a short specification. Listing~\ref{lst:spec} shows the one for
-Experiment~E8; the runner expands the factors into all combinations, repeats each five times in random
+Experiment~E2; the runner expands the factors into all combinations, repeats each five times in random
 order, and starts a fresh cluster for every run.
 
-\lstinputlisting[language={},caption={Specification of Experiment E8 (\texttt{experiments/e8\_triangle\_sweep.yaml})},label={lst:spec},numbers=none]{experiments/e8_triangle_sweep.yaml}
+\lstinputlisting[language={},caption={Specification of Experiment E2 (\texttt{experiments/e2\_triangle.yaml})},label={lst:spec},numbers=none]{experiments/e2_triangle.yaml}
 
 \chapter{Project Schedule}
 \label{app:schedule}
 
-Figure~\ref{fig:gantt} shows the schedule planned at the proposal stage together with the two main
-milestones as they occurred: the mid-term report (24~August~2026) and the final experiment campaign
-(6~October~2026). The final phase added work that was not in the original plan: the audit of the
-mid-term prototype, the rebuilt protocols, the network emulator, the history checkers and Experiment~E8.
+Figure~\ref{fig:gantt} shows the schedule planned at the proposal stage together with the main
+milestones as they occurred: the mid-term report (24~August~2026), a first experiment campaign
+(6~October~2026), and the refocused campaign (\DcampaignStart). The final phase added work that was not in
+the original plan: the audit of the mid-term prototype, the rebuilt protocols, the network emulator, the
+history checkers, the replay, and the narrowing of the study to causal consistency after reviewer
+feedback.
 
 \begin{figure}[!htbp]
 \centering
 \begin{ganttchart}[
     time slot format=isodate,
-    x unit=0.70mm, y unit title=0.55cm, y unit chart=0.62cm,
+    x unit=0.55mm, y unit title=0.55cm, y unit chart=0.62cm,
     title label font=\scriptsize, bar label font=\scriptsize, milestone label font=\scriptsize\bfseries,
     bar/.append style={fill=blue!25},
     milestone/.append style={fill=orange!80!black},
     milestone left shift=-3, milestone right shift=3
-  ]{2026-06-10}{2026-10-27}
+  ]{2026-06-10}{2026-12-15}
   \gantttitlecalendar{month=name} \\
   \ganttbar{Phase 1: design and architecture}{2026-06-10}{2026-07-07} \\
   \ganttbar{Phase 2: core implementation}{2026-07-08}{2026-08-25} \\
   \ganttbar{Phase 3: testing and validation}{2026-08-26}{2026-09-15} \\
   \ganttbar{Phase 4: benchmarking}{2026-09-16}{2026-10-06} \\
   \ganttbar{Phase 5: analysis and report}{2026-10-07}{2026-10-27} \\
+  \ganttbar{Phase 6: review, refocus, final campaign}{2026-11-20}{2026-12-15} \\
   \ganttmilestone{Mid-term report}{2026-08-24} \\
-  \ganttmilestone{Final campaign}{2026-10-06}
+  \ganttmilestone{First campaign}{2026-10-06} \\
+  \ganttmilestone{Reviewer feedback}{2026-11-26}
 \end{ganttchart}
-\caption{Project schedule as planned at the proposal stage, with actual milestones}
+\caption{Project schedule: phases 1--5 as planned at the proposal stage, phase 6 added after review, with actual milestones}
 \label{fig:gantt}
 \end{figure}

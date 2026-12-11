@@ -1,6 +1,6 @@
 flowchart TB
-    subgraph Clients["Load generator (bench) — one session per client"]
-        S1["Session<br/>causal context<br/>(causal mode)"]
+    subgraph Clients["Load generator (runner) — one session per client"]
+        S1["Session<br/>causal context (causal mode)<br/>moves every n ops (optional)"]
     end
 
     subgraph Node["Replica i (one OS process, pinned to its own core)"]
@@ -9,30 +9,27 @@ flowchart TB
         P{"Protocol<br/>(--mode)"}
         EV["Eventual<br/>local write + stream"]
         CA["Causal<br/>wait for context,<br/>local write + deps"]
-        ST["Strong (ABD)<br/>quorum query + store"]
         HLC["HLC (l, c, node)"]
         STORE["Sharded store<br/>LWW on versions"]
         BUF["Causal buffer<br/>per-origin FIFO queues,<br/>version vector"]
         OUT["Outboxes<br/>FIFO stream per peer,<br/>acks + retransmit"]
-        RS["Replication gRPC<br/>Stream / QuorumRead / QuorumWrite"]
-        ADM["Admin HTTP<br/>metrics, state, partition"]
+        RS["Replication gRPC<br/>Stream"]
+        ADM["Admin HTTP<br/>metrics, state"]
         KV --> P
-        P --> EV & CA & ST
-        EV & CA & ST --> HLC
+        P --> EV & CA
+        EV & CA --> HLC
         EV --> STORE
         CA --> BUF --> STORE
         EV & CA --> OUT
         RS -->|"eventual"| STORE
         RS -->|"causal"| BUF
-        RS -->|"strong"| STORE
     end
 
-    NET["Emulated links (netem)<br/>one-way delay ± jitter, FIFO, partitions"]
+    NET["Emulated links (netem)<br/>one-way delay per link, FIFO"]
     PEERS["Replicas j ≠ i"]
 
     S1 -->|"gRPC (undelayed)"| KV
     OUT --> NET
-    ST -->|"quorum RPCs"| NET
     NET --> PEERS
     PEERS --> NET --> RS
-    RUNNER["Runner"] -.->|"start / reset / scrape / partition"| ADM
+    RUNNER["Runner<br/>check + replay every history"] -.->|"start / reset / scrape"| ADM

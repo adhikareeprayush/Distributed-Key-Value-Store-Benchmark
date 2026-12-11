@@ -14,6 +14,7 @@ import (
 	"github.com/adhikareeprayush/kv-store/internal/client"
 	"github.com/adhikareeprayush/kv-store/internal/history"
 	"github.com/adhikareeprayush/kv-store/internal/metrics"
+	"github.com/adhikareeprayush/kv-store/internal/predict"
 	"github.com/adhikareeprayush/kv-store/internal/verify"
 )
 
@@ -28,7 +29,8 @@ type Options struct {
 	Only     string // run only runs whose ID contains this substring
 	DryRun   bool
 	Log      io.Writer
-	// HistoryLimit caps recorded operations per run (default 400 000).
+	// HistoryLimit caps recorded operations per run (0 = unlimited, the
+	// default: every operation of every run is checked).
 	HistoryLimit int
 }
 
@@ -48,7 +50,13 @@ type Result struct {
 	LoadConv float64                `json:"converge_after_load_ms"` // -1 = timeout
 	RunConv  float64                `json:"converge_after_run_ms"`  // -1 = timeout
 	Verify   *verify.Report         `json:"verify,omitempty"`
-	Error    string                 `json:"error,omitempty"`
+	// Predict is the history-based prediction of deliveries that overtake a
+	// causal dependency; TIVPairs is the topology's ceiling (package predict).
+	Predict  *predict.Report `json:"predict,omitempty"`
+	TIVPairs float64         `json:"tiv_pairs"`
+	// Host shows interference from other programs and frequency drift.
+	Host  *Host  `json:"host,omitempty"`
+	Error string `json:"error,omitempty"`
 }
 
 func Campaign(ctx context.Context, opt Options) error {
@@ -57,9 +65,6 @@ func Campaign(ctx context.Context, opt Options) error {
 	}
 	if opt.NodeBin == "" {
 		opt.NodeBin = "bin/node"
-	}
-	if opt.HistoryLimit == 0 {
-		opt.HistoryLimit = 400_000
 	}
 	spec, err := LoadSpec(opt.SpecPath)
 	if err != nil {
@@ -91,26 +96,18 @@ func Campaign(ctx context.Context, opt Options) error {
 		if !strings.Contains(r.ID, opt.Only) {
 			continue
 		}
-		note := ""
-		if opt.Duration > 0 || opt.Warmup > 0 {
-			if r.Spec.Partition != "" {
-				// A shortened run would end before the scheduled partition.
-				note = " (spec duration kept: partition schedule)"
-			} else {
-				if opt.Duration > 0 {
-					r.Spec.Duration = Duration(opt.Duration)
-				}
-				if opt.Warmup > 0 {
-					r.Spec.Warmup = Duration(opt.Warmup)
-				}
-			}
+		if opt.Duration > 0 {
+			r.Spec.Duration = Duration(opt.Duration)
+		}
+		if opt.Warmup > 0 {
+			r.Spec.Warmup = Duration(opt.Warmup)
 		}
 		dir := filepath.Join(opt.OutDir, "runs", r.ID)
 		if _, err := os.Stat(filepath.Join(dir, "summary.json")); err == nil {
 			fmt.Fprintf(opt.Log, "[%d/%d] %s exists, skipping\n", r.Index+1, len(runs), r.ID)
 			continue
 		}
-		fmt.Fprintf(opt.Log, "[%d/%d] %s %v%s\n", r.Index+1, len(runs), r.ID, r.Factor, note)
+		fmt.Fprintf(opt.Log, "[%d/%d] %s %v\n", r.Index+1, len(runs), r.ID, r.Factor)
 		if opt.DryRun {
 			continue
 		}
@@ -128,9 +125,10 @@ func Campaign(ctx context.Context, opt Options) error {
 		line := fmt.Sprintf("    tput=%.0f ops/s p50=%s p99=%s errs=%d", res.Bench.Throughput,
 			time.Duration(res.Bench.Latency["all"].P50), time.Duration(res.Bench.Latency["all"].P99), res.Bench.Errors)
 		if v := res.Verify; v != nil {
-			line += fmt.Sprintf(" causal-viol=%d stale=%.3f", v.Causal.Violations, v.Staleness.StaleRate)
-			if v.Linearizability != nil {
-				line += fmt.Sprintf(" lin=%v(%d illegal,%d unknown)", v.Linearizability.Linearizable, v.Linearizability.Illegal, v.Linearizability.Unknown)
+			line += fmt.Sprintf(" causal-viol=%d session-viol=%d stale=%.3f checked=%d",
+				v.Causal.Violations, v.Session.RYWViolations+v.Session.MRViolations, v.Staleness.StaleRate, v.Ops)
+			if v.Truncated {
+				line += " TRUNCATED"
 			}
 		}
 		if res.Error != "" {
@@ -149,7 +147,8 @@ func Campaign(ctx context.Context, opt Options) error {
 func execute(ctx context.Context, opt Options, specName string, r Run, dir string) Result {
 	s := r.Spec
 	res := Result{ID: r.ID, Spec: specName, Rep: r.Rep, Seed: r.Seed, Factors: r.Factor, Run: s,
-		Started: time.Now(), Pinned: s.Pin && CanPin(s.Nodes), LoadConv: -1, RunConv: -1}
+		Started: time.Now(), Pinned: s.Pin && CanPin(s.Nodes), LoadConv: -1, RunConv: -1,
+		TIVPairs: predict.TIVPairFraction(s.Nodes, s.LinkDelay)}
 	fail := func(err error) Result {
 		res.Error = err.Error()
 		res.WallSec = time.Since(res.Started).Seconds()
@@ -193,7 +192,7 @@ func execute(ctx context.Context, opt Options, specName string, r Run, dir strin
 	}
 
 	cfg := bench.RunConfig{
-		Threads: s.Threads, Affinity: client.Affinity(s.Affinity),
+		Threads: s.Threads, SwitchEvery: s.SwitchEvery,
 		Warmup: s.Warmup.D(), Duration: s.Duration.D(), OpTimeout: s.OpTimeout.D(),
 		Seed: r.Seed, History: s.History, HistoryLimit: opt.HistoryLimit,
 	}
@@ -210,43 +209,23 @@ func execute(ctx context.Context, opt Options, specName string, r Run, dir strin
 	if err := pc.resetMetrics(); err != nil {
 		return fail(err)
 	}
-
-	partErr := make(chan error, 1)
-	healed := make(chan struct{})
-	if s.Partition != "" {
-		node, from, to, _ := parsePartition(s.Partition)
-		runStart := time.Now()
-		go func() {
-			defer close(healed)
-			sleepUntil(ctx, runStart.Add(from))
-			if err := pc.partition(node); err != nil {
-				partErr <- err
-				return
-			}
-			sleepUntil(ctx, runStart.Add(to))
-			if err := pc.heal(); err != nil {
-				partErr <- err
-			}
-		}()
-	} else {
-		close(healed)
-	}
+	probe := startHostProbe(replicaCPUs(s.Nodes, res.Pinned))
 
 	br, err := bench.Run(ctx, cl, w, cfg, t0)
 	if err != nil {
+		probe.finish(0)
 		return fail(err)
 	}
 	res.Bench = br
 	if res.Nodes, err = pc.metrics(); err != nil {
+		probe.finish(0)
 		return fail(err)
 	}
-	<-healed
-	select {
-	case err := <-partErr:
-		return fail(fmt.Errorf("partition control: %w", err))
-	default:
+	var nodesSec float64
+	for _, n := range res.Nodes {
+		nodesSec += n.CPUSec
 	}
-	_ = pc.heal() // no-op unless the run ended inside the partition window
+	res.Host = probe.finish(nodesSec)
 	if d := pc.waitConverged(w.KeyPrefix, 30*time.Second); d >= 0 {
 		res.RunConv = float64(d.Microseconds()) / 1000
 	}
@@ -255,12 +234,10 @@ func execute(ctx context.Context, opt Options, specName string, r Run, dir strin
 
 	if s.History {
 		ops := append(loadOps, br.History...)
-		rep := verify.Check(ops, verify.Options{
-			Linearizability: s.Linearizable,
-			LinOptions:      verify.LinOptions{VisualizeDir: dir},
-			Truncated:       br.HistoryTruncated,
-		})
+		rep := verify.Check(ops, verify.Options{Truncated: br.HistoryTruncated})
 		res.Verify = &rep
+		pr := predict.Replay(ops, s.Nodes, s.LinkDelay, bench.LoaderBase, t0.UnixNano())
+		res.Predict = &pr
 		if s.SaveHistory && r.Rep == 0 { // first repetition only: histories are large
 			if err := history.Save(filepath.Join(dir, "history.jsonl.gz"), ops); err != nil {
 				return fail(err)
@@ -269,13 +246,6 @@ func execute(ctx context.Context, opt Options, specName string, r Run, dir strin
 	}
 	res.WallSec = time.Since(res.Started).Seconds()
 	return res
-}
-
-func sleepUntil(ctx context.Context, t time.Time) {
-	select {
-	case <-time.After(time.Until(t)):
-	case <-ctx.Done():
-	}
 }
 
 func writeJSON(path string, v any) error {

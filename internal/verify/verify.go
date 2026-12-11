@@ -1,13 +1,12 @@
 // Package verify checks a recorded history against the guarantees each mode
 // claims, so that every benchmark run carries evidence about its consistency:
 //
-//   - Linearizability per key (Porcupine; Herlihy & Wing). Strong mode must pass.
 //   - Causal consistency. Two checks over the causal order co = (so ∪ wr)+:
 //     the bad patterns of Bouajjani et al. (POPL 2017) for CC, which hold for
 //     any arbitration, and "CausalStale": a read returning a version older
 //     than a same-key write in its causal past. The second is causal+
 //     (causal convergence) with the store's actual last-writer-wins order.
-//     Causal and strong modes must pass both.
+//     Causal mode must pass both; eventual mode is the negative control.
 //   - Session guarantees (Terry et al. 1994): read-your-writes, monotonic reads.
 //   - Staleness (Bailis et al.'s PBS; Golab et al.): a read is stale if a newer
 //     version had completed before the read started; reports k- and t-staleness.
@@ -24,21 +23,17 @@ import (
 
 // Report bundles every check for one history.
 type Report struct {
-	Ops             int             `json:"ops"`
-	Truncated       bool            `json:"truncated"`
-	Reads           int             `json:"reads"`
-	Writes          int             `json:"writes"`
-	Sessions        int             `json:"sessions"`
-	Linearizability *LinReport      `json:"linearizability,omitempty"`
-	Causal          CausalReport    `json:"causal"`
-	Session         SessionReport   `json:"session"`
-	Staleness       StalenessReport `json:"staleness"`
+	Ops       int             `json:"ops"`
+	Truncated bool            `json:"truncated"`
+	Reads     int             `json:"reads"`
+	Writes    int             `json:"writes"`
+	Sessions  int             `json:"sessions"`
+	Causal    CausalReport    `json:"causal"`
+	Session   SessionReport   `json:"session"`
+	Staleness StalenessReport `json:"staleness"`
 }
 
 type Options struct {
-	// Linearizability enables the (potentially expensive) Porcupine check.
-	Linearizability bool
-	LinOptions      LinOptions
 	// Truncated marks a history whose recording stopped early. Reads that
 	// observed an unrecorded write are then skipped instead of being reported as
 	// thin-air reads. Dropping operations only removes constraints, so every
@@ -62,10 +57,6 @@ func Check(ops []history.Op, opt Options) Report {
 	r.Causal = checkCausal(h)
 	r.Session = checkSessions(h)
 	r.Staleness = checkStaleness(h)
-	if opt.Linearizability {
-		lr := CheckLinearizability(ops, opt.LinOptions)
-		r.Linearizability = &lr
-	}
 	return r
 }
 

@@ -107,12 +107,6 @@ func startCluster(ctx context.Context, bin string, s RunSpec, seed int64, dir st
 			"--jitter=" + s.Jitter.D().String(),
 			fmt.Sprintf("--seed=%d", seed),
 		}
-		if s.Partition != "" {
-			args = append(args, "--netem")
-		}
-		if s.ClockSkew != 0 && i == s.Nodes {
-			args = append(args, "--clock-skew="+s.ClockSkew.D().String())
-		}
 		name := bin
 		if pin {
 			args = append([]string{"-c", nodeCPUs(i), bin}, args...)
@@ -255,27 +249,4 @@ func (pc *procCluster) waitConverged(prefix string, timeout time.Duration) time.
 		time.Sleep(5 * time.Millisecond)
 	}
 	return -1
-}
-
-// partition isolates node (1-based) from every other replica.
-func (pc *procCluster) partition(node uint32) error {
-	var others []string
-	for i := 1; i <= len(pc.admins); i++ {
-		if uint32(i) != node {
-			others = append(others, fmt.Sprint(i))
-			if err := pc.post(i-1, fmt.Sprintf("/partition?peers=%d", node)); err != nil {
-				return err
-			}
-		}
-	}
-	return pc.post(int(node)-1, "/partition?peers="+strings.Join(others, ","))
-}
-
-func (pc *procCluster) heal() error {
-	for i := range pc.admins {
-		if err := pc.post(i, "/heal"); err != nil {
-			return err
-		}
-	}
-	return nil
 }

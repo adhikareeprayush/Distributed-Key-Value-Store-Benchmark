@@ -20,7 +20,7 @@ type Node struct {
 	ClientDeletes atomic.Uint64
 	ClientErrors  atomic.Uint64
 
-	UpdatesSent     atomic.Uint64 // eventual/causal: updates enqueued for peers (per peer)
+	UpdatesSent     atomic.Uint64 // updates enqueued for peers (counted once per peer)
 	UpdatesReceived atomic.Uint64
 	UpdatesApplied  atomic.Uint64 // accepted by LWW
 	UpdatesStale    atomic.Uint64 // superseded by a newer version on arrival
@@ -28,13 +28,7 @@ type Node struct {
 	DepEntriesSent  atomic.Uint64 // causal: dependency-vector entries carried by sent updates
 	Retransmits     atomic.Uint64 // updates re-sent after a stream reconnect
 
-	QuorumReadsSent  atomic.Uint64 // strong: QuorumRead RPCs issued
-	QuorumWritesSent atomic.Uint64 // strong: QuorumWrite RPCs issued
-	ABDReads         atomic.Uint64
-	ABDWriteBacks    atomic.Uint64 // reads that needed the write-back phase
-	QuorumFailures   atomic.Uint64
-
-	PeerMsgsSent  atomic.Uint64 // all inter-replica gRPC messages (any mode)
+	PeerMsgsSent  atomic.Uint64 // all inter-replica gRPC messages
 	PeerBytesSent atomic.Uint64 // their wire bytes
 
 	// Visibility: time from a write's creation at its origin (HLC wall time) to
@@ -82,7 +76,6 @@ func (m *Node) Reset() {
 		&m.ClientPuts, &m.ClientGets, &m.ClientDeletes, &m.ClientErrors,
 		&m.UpdatesSent, &m.UpdatesReceived, &m.UpdatesApplied, &m.UpdatesStale,
 		&m.BatchesSent, &m.DepEntriesSent, &m.Retransmits,
-		&m.QuorumReadsSent, &m.QuorumWritesSent, &m.ABDReads, &m.ABDWriteBacks, &m.QuorumFailures,
 		&m.PeerMsgsSent, &m.PeerBytesSent,
 	} {
 		c.Store(0)
@@ -123,24 +116,19 @@ func (m *Node) Snapshot() NodeSnapshot {
 		ElapsedSec: float64(time.Now().UnixNano()-m.resetAt.Load()) / 1e9,
 		CPUSec:     float64(cpuNanos()-m.cpuStart.Load()) / 1e9,
 		Counters: map[string]uint64{
-			"client_puts":        m.ClientPuts.Load(),
-			"client_gets":        m.ClientGets.Load(),
-			"client_deletes":     m.ClientDeletes.Load(),
-			"client_errors":      m.ClientErrors.Load(),
-			"updates_sent":       m.UpdatesSent.Load(),
-			"updates_received":   m.UpdatesReceived.Load(),
-			"updates_applied":    m.UpdatesApplied.Load(),
-			"updates_stale":      m.UpdatesStale.Load(),
-			"batches_sent":       m.BatchesSent.Load(),
-			"dep_entries_sent":   m.DepEntriesSent.Load(),
-			"retransmits":        m.Retransmits.Load(),
-			"quorum_reads_sent":  m.QuorumReadsSent.Load(),
-			"quorum_writes_sent": m.QuorumWritesSent.Load(),
-			"abd_reads":          m.ABDReads.Load(),
-			"abd_write_backs":    m.ABDWriteBacks.Load(),
-			"quorum_failures":    m.QuorumFailures.Load(),
-			"peer_msgs_sent":     m.PeerMsgsSent.Load(),
-			"peer_bytes_sent":    m.PeerBytesSent.Load(),
+			"client_puts":      m.ClientPuts.Load(),
+			"client_gets":      m.ClientGets.Load(),
+			"client_deletes":   m.ClientDeletes.Load(),
+			"client_errors":    m.ClientErrors.Load(),
+			"updates_sent":     m.UpdatesSent.Load(),
+			"updates_received": m.UpdatesReceived.Load(),
+			"updates_applied":  m.UpdatesApplied.Load(),
+			"updates_stale":    m.UpdatesStale.Load(),
+			"batches_sent":     m.BatchesSent.Load(),
+			"dep_entries_sent": m.DepEntriesSent.Load(),
+			"retransmits":      m.Retransmits.Load(),
+			"peer_msgs_sent":   m.PeerMsgsSent.Load(),
+			"peer_bytes_sent":  m.PeerBytesSent.Load(),
 		},
 		BufferMax: m.BufferDepthMax.Load(),
 		Histograms: map[string]Snapshot{

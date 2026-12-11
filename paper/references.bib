@@ -1,4 +1,5 @@
-% Verified references (see docs/RESEARCH_PLAN.md §12). Check page numbers marked TODO.
+% References of the paper. Metadata checked against Crossref on 2026-11-28
+% (docs/defense/research-notes.md section 4). Remaining TODO: hu2025 author names.
 
 @inproceedings{pileus,
   author = {Terry, Douglas B. and Prabhakaran, Vijayan and Kotla, Ramakrishna and Balakrishnan, Mahesh and Aguilera, Marcos K. and Abu-Libdeh, Hussam},
@@ -200,7 +201,7 @@
   author = {Gray, Jim and Sundaresan, Prakash and Englert, Susanne and Baclawski, Ken and Weinberger, Peter J.},
   title = {Quickly Generating Billion-Record Synthetic Databases},
   booktitle = {Proc. ACM SIGMOD International Conference on Management of Data},
-  pages = {243--252}, year = {1994}, note = {TODO: verify pages}}
+  pages = {243--252}, year = {1994}, doi = {10.1145/191839.191886}}
 
 @article{viotti,
   author = {Viotti, Paolo and Vukoli{\'c}, Marko},
@@ -217,8 +218,8 @@
 @article{papadopoulos,
   author = {Papadopoulos, Alessandro Vittorio and others},
   title = {Methodological Principles for Reproducible Performance Evaluation in Cloud Computing},
-  journal = {IEEE Transactions on Software Engineering}, year = {2021},
-  doi = {10.1109/TSE.2019.2927908}, note = {TODO: verify volume/issue/pages}}
+  journal = {IEEE Transactions on Software Engineering}, volume = {47}, number = {8},
+  pages = {1528--1543}, year = {2021}, doi = {10.1109/TSE.2019.2927908}}
 
 @article{cap,
   author = {Gilbert, Seth and Lynch, Nancy},
@@ -238,11 +239,12 @@
   booktitle = {Proc. 15th IEEE International Conference on Distributed Computing Systems (ICDCS)},
   pages = {36--43}, year = {1995}, doi = {10.1109/ICDCS.1995.500000}}
 
+% mattern95: not cited at present (content not verified; see research-notes section 4).
 @inproceedings{mattern95,
   author = {Mattern, Friedemann and F{\"u}nfrocken, Stefan},
   title = {A Non-Blocking Lightweight Implementation of Causal Order Message Delivery},
   booktitle = {Theory and Practice in Distributed Systems},
-  series = {LNCS}, pages = {197--213}, year = {1995}, doi = {10.1007/3-540-60042-6_14}}
+  series = {LNCS}, volume = {938}, pages = {197--213}, year = {1995}, doi = {10.1007/3-540-60042-6_14}}
 
 @inproceedings{saturn,
   author = {Bravo, Manuel and Rodrigues, Lu{\'\i}s and Van Roy, Peter},
@@ -254,8 +256,7 @@
   author = {Spirovska, Kristina and Didona, Diego and Zwaenepoel, Willy},
   title = {Optimistic Causal Consistency for Geo-Replicated Key-Value Stores},
   booktitle = {Proc. IEEE 37th International Conference on Distributed Computing Systems (ICDCS)},
-  pages = {2626--2629}, year = {2017}, doi = {10.1109/ICDCS.2017.192},
-  note = {TODO: verify exact title}}
+  pages = {2626--2629}, year = {2017}, doi = {10.1109/ICDCS.2017.192}}
 
 @article{hat,
   author = {Bailis, Peter and Davidson, Aaron and Fekete, Alan and Ghodsi, Ali and Hellerstein, Joseph M. and Stoica, Ion},
@@ -264,15 +265,15 @@
   year = {2013}, doi = {10.14778/2732232.2732237}}
 
 @inproceedings{gesto,
-  author = {Afonso, N. and Bravo, M. and Rodrigues, L.},
-  title = {{Gesto} [TODO: copy the exact title from the DOI below]},
+  author = {Afonso, Nuno and Bravo, Manuel and Rodrigues, Lu{\'\i}s},
+  title = {Combining High Throughput and Low Migration Latency for Consistent Data Storage on the Edge},
   booktitle = {Proc. 29th International Conference on Computer Communications and Networks (ICCCN)},
-  year = {2020}, doi = {10.1109/ICCCN49398.2020.9209720}}
+  pages = {1--11}, year = {2020}, doi = {10.1109/ICCCN49398.2020.9209720}}
 
 @article{geococo,
-  author = {Xu, D. and others},
+  author = {Xu, Duling and Li, Tong and Sun, Zegang and Chen, Zheng and Zhou, Weixing and Zhang, Yanfeng and Lu, Wei and Du, Xiaoyong},
   title = {Performant Synchronization in Geo-Distributed Databases},
-  journal = {Proc. ACM on Management of Data}, volume = {4}, number = {1}, year = {2026},
+  journal = {Proc. ACM on Management of Data}, volume = {4}, number = {1}, pages = {1--28}, year = {2026},
   doi = {10.1145/3786677}}
 
 @inproceedings{lumezanu09,
@@ -280,3 +281,35 @@
   title = {Triangle Inequality Variations in the {I}nternet},
   booktitle = {Proc. 9th ACM SIGCOMM Internet Measurement Conference (IMC)},
   pages = {177--183}, year = {2009}, doi = {10.1145/1644893.1644914}}
+
+@article{little,
+  author = {Little, John D. C.},
+  title = {A Proof for the Queuing Formula: {$L = \lambda W$}},
+  journal = {Operations Research}, volume = {9}, number = {3}, pages = {383--387}, year = {1961},
+  doi = {10.1287/opre.9.3.383}}
+
+% ── Added 2026-11-28 for the defence (verified in docs/defense/research-notes.md) ──
+
+@article{schwarz94,
+  author = {Schwarz, Reinhard and Mattern, Friedemann},
+  title = {Detecting Causal Relationships in Distributed Computations: In Search of the Holy Grail},
+  journal = {Distributed Computing}, volume = {7}, number = {3}, pages = {149--174}, year = {1994},
+  doi = {10.1007/BF02277859}}
+
+@article{lima23,
+  author = {Lima, Stanley and Araujo, Filipe and de Oliveira Guerreiro, Miguel and Correia, Jaime and Bento, Andre and Barbosa, Raul},
+  title = {Efficient Causal Access in Geo-Replicated Storage Systems},
+  journal = {J. Grid Computing}, volume = {21}, number = {1}, note = {Art.~8},
+  year = {2023}, doi = {10.1007/s10723-022-09640-z}}
+
+@techreport{mahajan11,
+  author = {Mahajan, Prince and Alvisi, Lorenzo and Dahlin, Mike},
+  title = {Consistency, Availability, and Convergence},
+  institution = {Dept. of Computer Science, The University of Texas at Austin},
+  number = {UTCS TR-11-22}, year = {2011}}
+
+@article{didona18,
+  author = {Didona, Diego and Guerraoui, Rachid and Wang, Jingjing and Zwaenepoel, Willy},
+  title = {Causal Consistency and Latency Optimality: Friend or Foe?},
+  journal = {Proc. VLDB Endowment}, volume = {11}, number = {11}, pages = {1618--1632},
+  year = {2018}, doi = {10.14778/3236187.3236210}}

@@ -31,26 +31,23 @@ func (b *hb) r(client int32, key string, val int64, ver int64, call, ret int64) 
 	return b
 }
 
-func check(b *hb) Report { return Check(b.ops, Options{Linearizability: true}) }
+func check(b *hb) Report { return Check(b.ops, Options{}) }
 
 func TestSequentialHistoryIsClean(t *testing.T) {
 	b := &hb{}
 	b.w(1, "x", 11, 0, 10).r(2, "x", 11, 1, 20, 30).w(2, "x", 21, 40, 50).r(1, "x", 21, 2, 60, 70)
 	rep := check(b)
-	if !rep.Linearizability.Linearizable || rep.Causal.Violations != 0 || rep.Staleness.StaleReads != 0 ||
+	if rep.Causal.Violations != 0 || rep.Staleness.StaleReads != 0 ||
 		rep.Session.RYWViolations != 0 || rep.Session.MRViolations != 0 {
 		t.Fatalf("clean history flagged: %+v", rep)
 	}
 }
 
-func TestStaleReadBreaksLinearizabilityOnly(t *testing.T) {
+func TestStaleReadIsNotACausalViolation(t *testing.T) {
 	b := &hb{}
 	// x=11 completes at 10; a later read (starts at 20) still returns absent.
 	b.w(1, "x", 11, 0, 10).r(2, "x", 0, 0, 20, 30)
 	rep := check(b)
-	if rep.Linearizability.Linearizable || rep.Linearizability.Illegal != 1 {
-		t.Fatalf("stale read must be non-linearizable: %+v", rep.Linearizability)
-	}
 	if rep.Staleness.StaleReads != 1 || rep.Staleness.K.Max != 1 || rep.Staleness.TNanos.Max != 10 {
 		t.Fatalf("staleness: %+v", rep.Staleness)
 	}
@@ -62,8 +59,8 @@ func TestStaleReadBreaksLinearizabilityOnly(t *testing.T) {
 func TestConcurrentReadMayReturnEitherValue(t *testing.T) {
 	b := &hb{}
 	b.w(1, "x", 11, 0, 10).w(1, "x", 12, 20, 40).r(2, "x", 11, 1, 25, 30) // read overlaps the second write
-	if rep := check(b); !rep.Linearizability.Linearizable || rep.Staleness.StaleReads != 0 {
-		t.Fatalf("overlapping read wrongly flagged: %+v %+v", rep.Linearizability, rep.Staleness)
+	if rep := check(b); rep.Staleness.StaleReads != 0 || rep.Causal.Violations != 0 {
+		t.Fatalf("overlapping read wrongly flagged: %+v %+v", rep.Staleness, rep.Causal)
 	}
 }
 
@@ -131,7 +128,7 @@ func TestFailedWritesHandling(t *testing.T) {
 	b.ops = append(b.ops, history.Op{Client: 1, Kind: history.Write, Key: "x", Value: 12, Call: 20, Return: 25, Err: true})
 	// A later read may see either value: the failed write may or may not have happened.
 	b.r(2, "x", 12, 7, 30, 40)
-	if rep := check(b); !rep.Linearizability.Linearizable || rep.Causal.ThinAirReads != 0 {
-		t.Fatalf("observed failed write mishandled: %+v %+v", rep.Linearizability, rep.Causal)
+	if rep := check(b); rep.Causal.ThinAirReads != 0 || rep.Causal.Violations != 0 {
+		t.Fatalf("observed failed write mishandled: %+v", rep.Causal)
 	}
 }

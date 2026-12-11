@@ -8,7 +8,7 @@ option go_package = "github.com/adhikareeprayush/kv-store/proto/kv";
 //
 // The client-facing API is identical in every consistency mode. The optional
 // `deps` fields carry the client's causal context; only causal mode reads them
-// (the client library leaves them empty in eventual and strong mode).
+// (the client library leaves them empty in eventual mode).
 
 service KVStore {
   rpc Put(PutRequest)       returns (PutResponse);

@@ -20,9 +20,7 @@ type Options struct {
 	// (1-based ids). Nil means no delay.
 	Delay  func(a, b uint32) time.Duration
 	Jitter time.Duration
-	// Netem forces emulated links even with zero delay (needed for partitions).
-	Netem bool
-	Seed  int64
+	Seed   int64
 }
 
 type Cluster struct {
@@ -59,7 +57,7 @@ func Start(opts Options) (*Cluster, error) {
 			if opts.Delay != nil {
 				d = opts.Delay(self, peer)
 			}
-			if opts.Netem || d > 0 || opts.Jitter > 0 {
+			if d > 0 || opts.Jitter > 0 {
 				l := netem.NewLink(d, opts.Jitter, opts.Seed+int64(i*opts.N+j))
 				links[peer] = l
 				c.links[[2]uint32{self, peer}] = l
@@ -85,25 +83,6 @@ func (c *Cluster) Stop() {
 	}
 	for _, n := range c.Nodes {
 		n.Close()
-	}
-}
-
-// Partition blocks every link between a node in group and a node outside it.
-func (c *Cluster) Partition(group ...uint32) {
-	in := map[uint32]bool{}
-	for _, id := range group {
-		in[id] = true
-	}
-	for k, l := range c.links {
-		if in[k[0]] != in[k[1]] {
-			l.Block()
-		}
-	}
-}
-
-func (c *Cluster) Heal() {
-	for _, l := range c.links {
-		l.Unblock()
 	}
 }
 

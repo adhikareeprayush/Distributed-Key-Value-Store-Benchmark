@@ -31,9 +31,45 @@ func TestAllExperimentSpecsExpand(t *testing.T) {
 	}
 }
 
+// The run counts quoted in README.md and docs/RESEARCH_PLAN.md: E1–E3 make the
+// 320-run campaign (scripts/run_experiments.sh runs e[1-3]_*); the E0 smoke
+// test is separate. A change to a spec's factors must be reflected there.
+func TestCampaignRunCounts(t *testing.T) {
+	want := map[string]int{"e0_smoke": 4, "e1_topology": 90, "e2_triangle": 90, "e3_switching": 140}
+	campaign := 0
+	for name, n := range want {
+		s, err := LoadSpec(filepath.Join("../../experiments", name+".yaml"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		runs, err := s.Expand()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(runs) != n {
+			t.Errorf("%s: %d runs, want %d", name, len(runs), n)
+		}
+		if name != "e0_smoke" {
+			campaign += len(runs)
+		}
+		for _, r := range runs {
+			// The theory (package predict) assumes fixed delays; see the e2 spec.
+			if r.Spec.Jitter != 0 {
+				t.Errorf("%s: run %s has jitter %v", name, r.ID, r.Spec.Jitter.D())
+			}
+			if !r.Spec.History {
+				t.Errorf("%s: run %s does not record its history", name, r.ID)
+			}
+		}
+	}
+	if campaign != 320 {
+		t.Errorf("campaign has %d runs, want 320", campaign)
+	}
+}
+
 func TestExpandFactorialExcludeAndShuffle(t *testing.T) {
 	s := &Spec{Name: "t", Repetitions: 2, BaseSeed: 1,
-		Factors: map[string][]any{"mode": {"eventual", "strong"}, "distribution": {"uniform", "zipfian"}, "theta": {0.5, 0.99}},
+		Factors: map[string][]any{"mode": {"eventual", "causal"}, "distribution": {"uniform", "zipfian"}, "theta": {0.5, 0.99}},
 		Exclude: []map[string]any{{"distribution": "uniform", "theta": 0.5}},
 	}
 	runs, err := s.Expand()
@@ -60,10 +96,16 @@ func TestTopologies(t *testing.T) {
 	if g.LinkDelay(2, 3) != 62*time.Millisecond {
 		t.Fatal("geo3 delay wrong")
 	}
-	if _, _, _, err := parsePartition("3@10s-20s"); err != nil {
-		t.Fatal(err)
+	// geo3 has large delays but satisfies the triangle inequality on every link.
+	for _, e := range [][3]uint32{{1, 2, 3}, {1, 3, 2}, {2, 3, 1}} {
+		if g.LinkDelay(e[0], e[1]) > g.LinkDelay(e[0], e[2])+g.LinkDelay(e[2], e[1]) {
+			t.Fatalf("geo3 violates the triangle inequality on %d-%d", e[0], e[1])
+		}
 	}
-	if _, _, _, err := parsePartition("3@20s-10s"); err == nil {
-		t.Fatal("empty interval accepted")
+	if err := (RunSpec{Mode: "strong", Nodes: 3, Threads: 1, Duration: 1, Topology: "uniform"}).Validate(); err == nil {
+		t.Fatal("strong mode accepted")
+	}
+	if err := (RunSpec{Mode: "causal", Nodes: 3, Threads: 1, Duration: 1, Topology: "uniform", SwitchEvery: -1}).Validate(); err == nil {
+		t.Fatal("negative switch_every accepted")
 	}
 }

@@ -45,7 +45,7 @@ type RunSpec struct {
 	Theta        float64  `yaml:"theta" json:"theta"`               // overrides zipfian_constant
 	RecordCount  int      `yaml:"record_count" json:"record_count"` // overrides record_count
 	Threads      int      `yaml:"threads" json:"threads"`
-	Affinity     string   `yaml:"affinity" json:"affinity"` // sticky | random
+	SwitchEvery  int      `yaml:"switch_every" json:"switch_every"` // move each client to another replica every n ops (0 = never)
 	Warmup       Duration `yaml:"warmup" json:"warmup"`
 	Duration     Duration `yaml:"duration" json:"duration"`
 	OpTimeout    Duration `yaml:"op_timeout" json:"op_timeout"`
@@ -53,12 +53,9 @@ type RunSpec struct {
 	Delay        Duration `yaml:"delay" json:"delay"`       // one-way, per link (uniform/asym base)
 	Asym         float64  `yaml:"asym" json:"asym"`         // slow-link multiplier for topology asym
 	Jitter       Duration `yaml:"jitter" json:"jitter"`
-	Partition    string   `yaml:"partition" json:"partition"`             // "3@10s-20s": isolate node 3 during [10s,20s) of the run phase
-	History      bool     `yaml:"history" json:"history"`                 // record and verify the history
-	SaveHistory  bool     `yaml:"save_history" json:"save_history"`       // keep history.jsonl.gz (first repetition only)
-	Linearizable bool     `yaml:"linearizability" json:"linearizability"` // run Porcupine (expensive)
-	Pin          bool     `yaml:"pin" json:"pin"`                         // pin each replica to its own physical core
-	ClockSkew    Duration `yaml:"clock_skew" json:"clock_skew"`           // skew applied to the last replica's clock
+	History      bool     `yaml:"history" json:"history"`           // record and verify the full history
+	SaveHistory  bool     `yaml:"save_history" json:"save_history"` // keep history.jsonl.gz (first repetition only)
+	Pin          bool     `yaml:"pin" json:"pin"`                   // pin each replica to its own physical core
 }
 
 // Spec is an experiment: defaults, factors (full factorial), repetitions.
@@ -86,7 +83,7 @@ type Run struct {
 
 var defaultRun = map[string]any{
 	"mode": "eventual", "nodes": 3, "workload": "bench/workloads/workload_a.yaml",
-	"threads": 16, "affinity": "sticky", "warmup": "5s", "duration": "20s", "op_timeout": "2s",
+	"threads": 16, "switch_every": 0, "warmup": "5s", "duration": "20s", "op_timeout": "2s",
 	"topology": "uniform", "delay": "0", "asym": 1.0, "jitter": "0", "history": true, "pin": true,
 }
 
@@ -222,7 +219,7 @@ func comboID(f map[string]string) string {
 
 func (r RunSpec) Validate() error {
 	switch r.Mode {
-	case "eventual", "causal", "strong":
+	case "eventual", "causal":
 	default:
 		return fmt.Errorf("bad mode %q", r.Mode)
 	}
@@ -248,25 +245,17 @@ func (r RunSpec) Validate() error {
 	default:
 		return fmt.Errorf("bad topology %q (uniform | asym<k> | geo3)", r.Topology)
 	}
-	if r.Affinity != "sticky" && r.Affinity != "random" {
-		return fmt.Errorf("bad affinity %q", r.Affinity)
-	}
-	if r.Partition != "" {
-		_, _, to, err := parsePartition(r.Partition)
-		if err != nil {
-			return err
-		}
-		if to > (r.Warmup + r.Duration).D() {
-			return fmt.Errorf("partition %q ends after the run (warmup+duration = %s)", r.Partition, (r.Warmup + r.Duration).D())
-		}
+	if r.SwitchEvery < 0 {
+		return fmt.Errorf("switch_every must be >= 0")
 	}
 	return nil
 }
 
 // geo3OneWay approximates one-way latencies between three cloud regions
 // (≈ half of typical published inter-region RTTs: N. Virginia–Oregon ~68 ms,
-// N. Virginia–Ireland ~74 ms, Oregon–Ireland ~124 ms). Verify against a current
-// RTT dataset (e.g. cloudping) before citing exact values.
+// N. Virginia–Ireland ~74 ms, Oregon–Ireland ~124 ms). It satisfies the
+// triangle inequality (62 ≤ 34 + 37) although its delays are large. Verify
+// against a current RTT dataset (e.g. cloudping) before citing exact values.
 var geo3OneWay = map[[2]uint32]time.Duration{
 	{1, 2}: 34 * time.Millisecond,
 	{1, 3}: 37 * time.Millisecond,
@@ -300,30 +289,4 @@ func (r RunSpec) asymFactor() float64 {
 		return k
 	}
 	return r.Asym
-}
-
-// parsePartition parses "3@10s-20s".
-func parsePartition(p string) (node uint32, from, to time.Duration, err error) {
-	at := strings.SplitN(p, "@", 2)
-	if len(at) != 2 {
-		return 0, 0, 0, fmt.Errorf("partition %q: want node@from-to", p)
-	}
-	var n int
-	if _, err := fmt.Sscanf(at[0], "%d", &n); err != nil || n < 1 {
-		return 0, 0, 0, fmt.Errorf("partition %q: bad node", p)
-	}
-	span := strings.SplitN(at[1], "-", 2)
-	if len(span) != 2 {
-		return 0, 0, 0, fmt.Errorf("partition %q: want from-to", p)
-	}
-	if from, err = time.ParseDuration(span[0]); err != nil {
-		return 0, 0, 0, err
-	}
-	if to, err = time.ParseDuration(span[1]); err != nil {
-		return 0, 0, 0, err
-	}
-	if to <= from {
-		return 0, 0, 0, fmt.Errorf("partition %q: empty interval", p)
-	}
-	return uint32(n), from, to, nil
 }

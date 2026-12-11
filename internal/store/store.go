@@ -1,4 +1,4 @@
-// Package store is the in-memory, versioned key-value map shared by all three
+// Package store is the in-memory, versioned key-value map shared by both
 // consistency modes. Every write — local or replicated — goes through Apply,
 // which keeps the version with the largest HLC timestamp (last-writer-wins).
 // Because hlc.Timestamp is a strict total order, replicas that apply the same

@@ -1,30 +1,41 @@
 \chapter*{ABSTRACT}
 \addcontentsline{toc}{chapter}{ABSTRACT}
 
-Choosing a consistency model for a replicated data store trades latency, availability and the
-anomalies that applications must tolerate, yet published comparisons usually measure systems that
-differ in more than their consistency protocol, and rarely check which guarantee was actually
-delivered. This project builds \sys{}, a replicated in-memory key-value store written in Go in which
-three replication protocols share one storage layer, one gRPC transport, one client library and one
-benchmark driver: eventual consistency (asynchronous last-writer-wins replication), causal
-consistency (Hybrid Logical Clock timestamps, per-client dependency vectors and a causal delivery
-buffer) and strong consistency (the ABD majority-quorum register, which is linearizable).
-Inter-replica links are emulated with configurable delay, and the client history of every benchmark
-run is checked for linearizability, causal consistency, session guarantees and staleness. An audit
-of the mid-term prototype found and corrected four correctness defects and several methodological
-flaws before the evaluation. In 1,170 runs, strong consistency's median read and write latency grew
-by 2.00 and 4.00~ms per millisecond of one-way delay---exactly one and two round trips---so it
-delivered 4 to 241 times less throughput than eventual consistency, while causal consistency cost
-3--7\% throughput, 11\% more CPU and 32\% more network bytes per operation. All 680 causal and strong
-runs were free of causal and session anomalies and all 65 strong histories checked were
-linearizable, whereas eventual consistency produced 479,204 causal and 178,670 session violations in
-60 runs. We further show that, with clients that stay on one replica, causal dependency waiting and
-eventual consistency's causal anomalies occur only when inter-replica delays violate the triangle
-inequality, with a sharp threshold at the predicted point, and that clients moving between replicas,
-not dependency tracking, dominate the cost of causal consistency.
+Causal consistency is widely regarded as the strongest consistency model that a replicated data store
+can provide while remaining available during network partitions, but it is often assumed to be
+expensive: updates carry dependency metadata, replicas hold updates until their dependencies arrive, and
+clients that move between replicas must wait for their causal past. This project asks when, beyond the
+fixed cost of the metadata, updates and clients actually have to wait, how long, and whether that
+waiting can be bounded and predicted. We built \sys{}, a replicated in-memory key-value store written in
+Go in which an eventually consistent protocol and a causally consistent protocol (Hybrid Logical Clocks,
+per-client dependency vectors and a causal delivery buffer) share one storage layer, transport, client
+library, benchmark driver and emulated network, and we checked the complete history of every one of
+\DrunsTotal{} runs (\DopsCheckedM{} million operations) on three replicas for causal consistency and
+session guarantees. With clients that stay on one replica, causal consistency cost from \DovhBmin\%
+(5\% writes) to \DovhWmax\% (90\% writes) of throughput in the topology experiment, on every topology
+tested. Its updates waited for dependencies only when the inter-replica delays violated the triangle
+inequality: as one link was slowed from one to six times the others, every run with the slow link at
+most twice as slow buffered at most \DtriMaxBelow\% of updates and every run beyond that at least
+\DtriMinAbove\%, rising to a ceiling of \DtriCeil\% set by the topology and the share of writes at each
+replica, while larger delays that satisfy the triangle inequality caused no waiting. Waiting delayed
+visibility: the median causal update became visible after \DtriVisSix~ms with the slowest link, against
+at most \DtriEvVisMax~ms in eventual mode. A trace-driven replay of each run's history through the buffer
+rules with the configured delays, with no fitted parameter, reproduced the share of buffered updates to
+within \DpredTivMAE{} percentage points on average on the \DpredTivRuns{} runs in which waiting can occur,
+and histories recorded in eventual mode predicted it to within \DevReplayCfgMAE{} points per
+configuration. Clients that switch replica on every operation made causal consistency \DswUniSlowOne{}
+to \DswGeoSlowOne{} times slower than eventual consistency; each switch waited close to one mean link
+delay, measured throughput was at or above an approximate closed-form lower bound in \DswBoundOK{} of
+\DswBoundN{} switching configurations, and the 95\% confidence interval of causal throughput was within
+10\% of its sticky-client value from \DswUniNtenCI{} operations between switches. Causal mode produced no
+causal or session violation in any run; eventual consistency, the negative control, produced
+\DeventualCausalViol{} causal and \DeventualSessionViol{} session violations. The triangle condition is
+known from causal message delivery; the contribution is to measure it with an eventual control, and
+predict the waiting it causes, in a causally consistent key-value store, and to relate the cost of moving
+clients to how often they move. The results assume fixed link delays and dependencies created only
+through the store.
 
 \vspace{0.4cm}
-\textbf{Keywords:} distributed key-value store, replication, eventual consistency, causal
-consistency, linearizability, hybrid logical clocks, quorum systems, consistency verification,
-benchmarking, Go
+\textbf{Keywords:} causal consistency, eventual consistency, geo-replication, triangle inequality,
+dependency tracking, hybrid logical clocks, client migration, consistency verification, key-value store
 \clearpage

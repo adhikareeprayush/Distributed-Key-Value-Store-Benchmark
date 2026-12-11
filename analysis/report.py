@@ -1,16 +1,22 @@
 #!/usr/bin/env python3
-"""Build figures, tables and REPORT.md from runner results.
+"""Figures, tables, LaTeX number macros and REPORT.md for one campaign.
 
-    python3 analysis/report.py results/latest     # campaign in progress
-    python3 analysis/report.py results/campaign-2026-10-06   # a frozen campaign
+    python3 analysis/report.py results/<campaign>            # analyse
+    python3 analysis/report.py results/<campaign> --publish  # ... and copy into report + paper
 
-Expects <root>/<experiment>/runs.csv (+ runs/*/summary.json) for any subset of
-e1_throughput_latency … e8_triangle_sweep; missing experiments are skipped. Outputs go to
-<root>/figures, <root>/tables and <root>/REPORT.md.
+Reads <campaign>/{e1_topology,e2_triangle,e3_switching}/runs.csv and writes
+
+    <campaign>/figures/*.{pdf,png}   <campaign>/tables/*.{md,tex}
+    <campaign>/numbers.tex           every number quoted in the text, as \\D... macros
+    <campaign>/REPORT.md             summary with the same numbers
+
+--publish copies figures, tables and numbers.tex into latex-project-report/ and
+paper/generated/, so both documents quote the data and nothing is typed by hand.
 """
 from __future__ import annotations
 
-import json
+import math
+import shutil
 import sys
 from datetime import datetime
 from pathlib import Path
@@ -21,600 +27,997 @@ import pandas as pd
 from scipy import stats
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from common import (COLOR, DASH, INK2, MARKER, MODES, MUTED, SEQ, agg, fig_legend, fmt_ci, hist_cdf,  # noqa: E402
-                    load_runs, load_summaries, log_axis, mean_ci, merge_hist, mode_legend, mode_line,
-                    pairwise_modes, save, style, write_table)
+from common import (COLOR, DASH, INK2, MARKER, MODES, MUTED, WORKLOAD_ORDER, WORKLOAD_SHORT,  # noqa: E402
+                    load_runs, mean_ci, mode_handles, pairwise_modes, save, style)
+
+ROOT = Path(__file__).resolve().parents[1]
+EXPS = ["e1_topology", "e2_triangle", "e3_switching"]
+TOPO_LABEL = {"uniform": "uniform (10 ms)", "geo3": "geo3 (34/37/62 ms)", "asym6": "asym6 (one link 60 ms)"}
+# One-way delays (ms) of each ordered pair, for the switching model (mean delay to the new replica).
+PAIR_DELAYS = {"uniform": [10, 10, 10], "geo3": [34, 37, 62]}
+SWITCH_NEVER = 4096  # x position of "never switches" on log axes
+
+NUM: dict[str, str] = {}
 
 
-class Ctx:
-    def __init__(self, root: Path):
-        self.root = root
-        self.fig = root / "figures"
-        self.tab = root / "tables"
-        self.sections: list[str] = []
-        self.warnings: list[str] = []
-
-    def rel(self, p: str) -> str:
-        return str(Path(p).relative_to(self.root))
-
-    def figure(self, paths: list[str], caption: str) -> str:
-        png = [p for p in paths if p.endswith(".png")][0]
-        return f"![{caption}]({self.rel(png)})\n\n*{caption}*\n"
+def num(name: str, value, fmt: str = "{:,.1f}") -> str:
+    """Record a number for numbers.tex (as \\D<name>) and return its text."""
+    if isinstance(value, str):
+        text = value
+    elif value is None or (isinstance(value, float) and not math.isfinite(value)):
+        text = "--"
+    else:
+        text = fmt.format(value)
+    NUM[name] = text
+    return text
 
 
-def go_seconds(d: str) -> float:
-    """Seconds in a simple Go duration such as "10s", "500ms", "1m"."""
-    import re
-    m = re.fullmatch(r"([0-9.]+)(ms|s|m|h)", d.strip())
-    if not m:
-        raise ValueError(f"unsupported duration {d!r}")
-    return float(m.group(1)) * {"ms": 1e-3, "s": 1.0, "m": 60.0, "h": 3600.0}[m.group(2)]
+WORDS = {1: "One", 1.5: "OneHalf", 1.75: "OneThreeQ", 2: "Two", 2.25: "TwoQ", 2.5: "TwoHalf", 3: "Three",
+         4: "Four", 6: "Six", 16: "Sixteen", 64: "SixtyFour", 256: "TwoFiftySix", 1024: "ThousandTwentyFour"}
+DIGITS = ["Zero", "One", "Two", "Three", "Four", "Five", "Six", "Seven", "Eight", "Nine"]
 
 
-def run_of(summary: dict) -> dict:
-    """The run spec of a summary with lower-case keys (early results used Go field names)."""
-    return {k.lower(): v for k, v in summary["run"].items()}
+def word(x: float) -> str:
+    """Letters-only name for a factor value (LaTeX macro names cannot contain digits)."""
+    if x in WORDS:
+        return WORDS[x]
+    return "".join(DIGITS[int(c)] if c.isdigit() else "P" for c in f"{x:g}")
 
 
-def ok_runs(ctx: Ctx, df: pd.DataFrame, name: str) -> pd.DataFrame:
-    bad = df[df["error"] != ""]
-    if len(bad):
-        ctx.warnings.append(f"{name}: {len(bad)} run(s) failed — e.g. `{bad.iloc[0]['id']}`: {bad.iloc[0]['error']}")
-    return df[df["error"] == ""].copy()
+def pct(x: float, d: int = 1) -> str:
+    return "--" if not np.isfinite(x) else f"{100 * x:.{d}f}"
 
 
-def facts_table(rows: list[tuple[str, str]]) -> str:
-    return "| Check | Measured |\n|---|---|\n" + "".join(f"| {a} | {b} |\n" for a, b in rows)
+def ci_text(m: float, h: float, d: int = 0, tex: bool = True) -> str:
+    if not np.isfinite(m):
+        return "--"
+    if not np.isfinite(h):
+        return f"{m:,.{d}f}"
+    pm = " $\\pm$ " if tex else " ± "
+    return f"{m:,.{d}f}{pm}{h:,.{d}f}"
 
 
-# ── E1: throughput–latency ───────────────────────────────────────────────────
+def ratio_ci(a, b, conf: float = 0.95) -> tuple[float, float, float]:
+    """Ratio of geometric means a/b and its CI from Welch's t on log values (the method of
+    pairwise_modes); NaN if either group has fewer than two runs."""
+    xa = np.log(np.asarray(pd.Series(a).dropna(), float))
+    xb = np.log(np.asarray(pd.Series(b).dropna(), float))
+    xa, xb = xa[np.isfinite(xa)], xb[np.isfinite(xb)]
+    if len(xa) < 2 or len(xb) < 2:
+        return float("nan"), float("nan"), float("nan")
+    va, vb = xa.var(ddof=1) / len(xa), xb.var(ddof=1) / len(xb)
+    d = float(xa.mean() - xb.mean())
+    if va + vb == 0:
+        return math.exp(d), math.exp(d), math.exp(d)
+    dof = (va + vb) ** 2 / (va ** 2 / (len(xa) - 1) + vb ** 2 / (len(xb) - 1))
+    h = float(stats.t.ppf((1 + conf) / 2, dof) * math.sqrt(va + vb))
+    return math.exp(d), math.exp(d - h), math.exp(d + h)
 
-def e1(ctx: Ctx, df: pd.DataFrame) -> str:
-    df = ok_runs(ctx, df, "E1")
-    wls = [w for w in ["workload_a", "workload_b", "workload_f"] if w in set(df["workload"])]
-    delays = sorted(df["delay_ms"].unique())
-    fig, axes = plt.subplots(len(delays), len(wls), figsize=(7.0, 2.3 * len(delays)), squeeze=False)
-    for r, d in enumerate(delays):
-        for c, wl in enumerate(wls):
-            ax = axes[r][c]
-            sub = df[(df["delay_ms"] == d) & (df["workload"] == wl)]
-            for m in MODES:
-                g = sub[sub["mode"] == m].groupby("threads").agg(tput=("throughput", "mean"), p99=("lat_p99_us", "mean")).reset_index()
+
+def ratio_text(r: tuple[float, float, float], d: int = 2) -> str:
+    m, lo, hi = r
+    if not np.isfinite(m):
+        return "--"
+    return f"{m:.{d}f}" + (f" [{lo:.{d}f}, {hi:.{d}f}]" if np.isfinite(lo) else "")
+
+
+def boolcol(s: pd.Series) -> pd.Series:
+    return s.astype(str).str.lower().isin(["true", "1"])
+
+
+def kfactor(topology: str) -> float:
+    suffix = topology[4:] if topology.startswith("asym") else ""
+    return float(suffix) if suffix else float("nan")
+
+
+# ── tables ───────────────────────────────────────────────────────────────────
+
+TABLES: dict[str, str] = {}
+
+
+def table(name: str, caption: str, colspec: str, header: str, rows: list[list[str]], note: str = "") -> None:
+    """LaTeX table (report: table; paper: *_wide.tex with table*) plus a Markdown copy."""
+    body = "\n".join(" & ".join(r) + " \\\\" for r in rows)
+    inner = (f"\\caption{{{caption}}}\n\\label{{tab:{name}}}\n"
+             f"\\begin{{tabular}}{{{colspec}}}\n\\toprule\n{header}\n\\midrule\n{body}\n\\bottomrule\n\\end{{tabular}}\n")
+    if note:
+        inner += f"\\par\\smallskip{{\\scriptsize {note}}}\n"
+    head = "% generated by analysis/report.py — do not edit by hand\n"
+    TABLES[name] = head + f"\\begin{{table}}[!htbp]\n\\centering\n\\footnotesize\n{inner}\\end{{table}}\n"
+    TABLES[name + "_wide"] = head + f"\\begin{{table*}}[!t]\n\\centering\n\\footnotesize\n{inner}\\end{{table*}}\n"
+    plain = lambda s: (s.replace("$\\pm$", "±").replace("\\%", "%").replace("$", "").replace("\\infty", "∞")
+                       .replace("\\,", " ").replace("~", " ").replace("\\times", "×").replace("\\leq", "≤"))
+    # last header row only, without \cmidrule lines (they would become a stray Markdown row)
+    last = header.split("\\\\")[-2] if "\\\\" in header else ""
+    last = "\n".join(l for l in last.splitlines() if not l.strip().startswith("\\cmidrule"))
+    hdr = [plain(c) for c in last.split("&")] if last.strip() else []
+    md = ""
+    if hdr:
+        md += "| " + " | ".join(h.strip() for h in hdr) + " |\n|" + "|".join("---" for _ in hdr) + "|\n"
+    md += "".join("| " + " | ".join(plain(c) for c in r) + " |\n" for r in rows)
+    TABLES[name + ".md"] = f"{plain(caption)}\n\n{md}"
+
+
+# ── verification ─────────────────────────────────────────────────────────────
+
+def verification(dfs: dict[str, pd.DataFrame], lines: list[str]) -> None:
+    rows, allr = [], pd.concat(dfs.values(), ignore_index=True)
+    for exp, df in dfs.items():
+        for mode in MODES:
+            g = df[df["mode"] == mode]
+            if g.empty:
+                continue
+            sess = (g["ryw_violations"].fillna(0) + g["mr_violations"].fillna(0))
+            rows.append([exp.split("_")[0].upper(), mode, f"{len(g)}", f"{(g['error'] != '').sum()}",
+                         f"{boolcol(g['history_truncated']).sum()}", f"{g['verified_ops'].sum() / 1e6:,.1f}",
+                         f"{(g['causal_violations'].fillna(0) > 0).sum()}", f"{int(g['causal_violations'].fillna(0).sum()):,}",
+                         f"{(sess > 0).sum()}", f"{int(sess.sum()):,}"])
+    table("verification",
+          "Every run's complete history was checked for causal consistency and session guarantees "
+          "(read-your-writes, monotonic reads). Eventual consistency is the negative control.",
+          "llrrrrrrrr",
+          "& & & & Histories & Operations & \\multicolumn{2}{c}{Causal violations} & \\multicolumn{2}{c}{Session violations} \\\\\n"
+          "\\cmidrule(lr){7-8}\\cmidrule(lr){9-10}\n"
+          "Exp. & Mode & Runs & Errors & capped & checked (M) & runs & total & runs & total \\\\",
+          rows)
+    c, e = allr[allr["mode"] == "causal"], allr[allr["mode"] == "eventual"]
+    trunc = int(boolcol(allr["history_truncated"]).sum())
+    errs = int((allr["error"] != "").sum())
+    num("runsTotal", len(allr), "{:,}")
+    num("runsCausal", len(c), "{:,}")
+    num("runsEventual", len(e), "{:,}")
+    num("opsCheckedM", allr["verified_ops"].sum() / 1e6, "{:,.0f}")
+    num("truncatedRuns", trunc, "{:,}")
+    num("errorRuns", errs, "{:,}")
+    cv = int(c["causal_violations"].fillna(0).sum())
+    cs = int((c["ryw_violations"].fillna(0) + c["mr_violations"].fillna(0)).sum())
+    num("causalViolCausal", cv, "{:,}")
+    num("sessionViolCausal", cs, "{:,}")
+    num("eventualCausalViol", int(e["causal_violations"].fillna(0).sum()), "{:,}")
+    num("eventualSessionViol", int((e["ryw_violations"].fillna(0) + e["mr_violations"].fillna(0)).sum()), "{:,}")
+    num("eventualRunsWithViol", int(((e["causal_violations"].fillna(0) + e["ryw_violations"].fillna(0)
+                                      + e["mr_violations"].fillna(0)) > 0).sum()), "{:,}")
+    # Where eventual consistency's anomalies occur: by triangle inequality and client movement.
+    def tiv(row) -> bool:
+        return row["topology"].startswith("asym") and kfactor(row["topology"]) > 2
+    e = e.assign(tiv=e.apply(tiv, axis=1), moving=e["switch_every"].fillna(0) > 0)
+    cviol, sviol = e["causal_violations"].fillna(0), e["ryw_violations"].fillna(0) + e["mr_violations"].fillna(0)
+    for name, mask in [("StickyTI", ~e["tiv"] & ~e["moving"]), ("StickyTIV", e["tiv"] & ~e["moving"]),
+                       ("Moving", e["moving"])]:
+        num(f"ev{name}Runs", int(mask.sum()), "{:,}")
+        num(f"ev{name}Causal", int(cviol[mask].sum()), "{:,}")
+        num(f"ev{name}CausalRuns", int((cviol[mask] > 0).sum()), "{:,}")
+        num(f"ev{name}Session", int(sviol[mask].sum()), "{:,}")
+        num(f"ev{name}SessionRuns", int((sviol[mask] > 0).sum()), "{:,}")
+    sticky_c = c[c["switch_every"].fillna(0) == 0]
+    sticky_e = e[~e["moving"]]
+    num("staleCausal", 100 * sticky_c["stale_rate"].mean(), "{:.0f}")
+    num("staleEventual", 100 * sticky_e["stale_rate"].mean(), "{:.0f}")
+    lines += ["## Verification", "",
+              f"- {len(allr):,} runs ({len(c):,} causal, {len(e):,} eventual); {errs} with errors; "
+              f"**{trunc} histories capped** (must be 0: every operation of every run is checked).",
+              f"- {allr['verified_ops'].sum() / 1e6:,.1f} M operations checked in total.",
+              f"- Causal mode: **{cv} causal and {cs} session violations** in {len(c):,} runs.",
+              f"- Eventual mode (negative control): {NUM['eventualCausalViol']} causal and "
+              f"{NUM['eventualSessionViol']} session violations, in {NUM['eventualRunsWithViol']} of {len(e):,} runs.",
+              f"  - sticky clients, triangle inequality holds: {NUM['evStickyTICausal']} causal violations in "
+              f"{NUM['evStickyTIRuns']} runs; violated: {NUM['evStickyTIVCausal']} in {NUM['evStickyTIVCausalRuns']} of "
+              f"{NUM['evStickyTIVRuns']} runs; session violations with sticky clients: "
+              f"{int(sviol[~e['moving']].sum()):,}.",
+              f"  - moving clients: {NUM['evMovingSession']} session violations in {NUM['evMovingSessionRuns']} of "
+              f"{NUM['evMovingRuns']} runs.",
+              f"- Stale reads with sticky clients: causal {NUM['staleCausal']}%, eventual {NUM['staleEventual']}% "
+              "(neither model promises recency).", ""]
+    if trunc or errs:
+        lines += [f"> **WARNING:** {trunc} capped histories and {errs} failed runs — the claim "
+                  "'every run fully checked' does not hold for this campaign.", ""]
+
+
+# ── overhead with sticky clients ─────────────────────────────────────────────
+
+def sticky_configs(dfs: dict[str, pd.DataFrame]) -> pd.DataFrame:
+    """Every sticky-client configuration of the campaign, with causal's throughput cost.
+
+    cost = 1 - mean(causal) / mean(eventual); the 95% CI and Holm-adjusted p come from
+    Welch's t-test on log throughput when both modes have at least two runs."""
+    parts = []
+    for exp, df in dfs.items():
+        d = df[df["switch_every"].fillna(0) == 0].copy()
+        d["exp"] = exp
+        parts.append(d)
+    d = pd.concat(parts, ignore_index=True)
+    within = ["exp", "workload", "topology"]
+    means = d.groupby(within + ["mode"])["throughput"].mean().unstack("mode")
+    means = means.dropna(subset=[m for m in MODES if m in means.columns])
+    if means.empty or not set(MODES) <= set(means.columns):
+        return pd.DataFrame()
+    pw = means.reset_index()
+    pw["cost"] = 1 - pw["causal"] / pw["eventual"]
+    tests = pairwise_modes(d, "throughput", within)
+    if not tests.empty:
+        # ratio = eventual / causal (MODES order) → cost bounds 1 - 1/ratio
+        tests["cost_lo"], tests["cost_hi"] = 1 - 1 / tests["lo"], 1 - 1 / tests["hi"]
+        pw = pw.merge(tests[within + ["cost_lo", "cost_hi", "p_holm"]], on=within, how="left")
+    else:
+        pw["cost_lo"] = pw["cost_hi"] = pw["p_holm"] = np.nan
+    pw["tiv"] = [kfactor(t) > 2 if t.startswith("asym") else False for t in pw["topology"]]
+    return pw
+
+
+def overhead(dfs: dict[str, pd.DataFrame], lines: list[str]) -> None:
+    pw = sticky_configs(dfs)
+    if pw.empty:
+        return
+    num("ovhConfigs", len(pw), "{:,}")
+    num("ovhMin", 100 * pw["cost"].min())
+    num("ovhMax", 100 * pw["cost"].max())
+    for wl in WORKLOAD_ORDER:
+        g = pw[pw["workload"] == wl]
+        if not g.empty:
+            s = WORKLOAD_SHORT[wl]
+            num(f"ovh{s}min", 100 * g["cost"].min())
+            num(f"ovh{s}max", 100 * g["cost"].max())
+    # workload A also has sticky runs in E2 and E3; E3 (run last) varied most, so give E1+E2 separately
+    a12 = pw[(pw["workload"] == "workload_a") & pw["exp"].isin(["e1_topology", "e2_triangle"])]
+    num("ovhAminOneTwo", 100 * a12["cost"].min() if not a12.empty else float("nan"))
+    num("ovhAmaxOneTwo", 100 * a12["cost"].max() if not a12.empty else float("nan"))
+    ok = pw[~pw["tiv"]]
+    num("ovhTImin", 100 * ok["cost"].min() if not ok.empty else float("nan"))
+    num("ovhTImax", 100 * ok["cost"].max() if not ok.empty else float("nan"))
+    sig = (pw["p_holm"] < 0.05).sum()
+    num("ovhSignificant", int(sig), "{:,}")
+
+    e1 = dfs.get("e1_topology")
+    rows = []
+    if e1 is not None:
+        for topo in ["uniform", "geo3", "asym6"]:
+            for wl in WORKLOAD_ORDER:
+                g = e1[(e1["topology"] == topo) & (e1["workload"] == wl)]
                 if g.empty:
                     continue
-                mode_line(ax, g["tput"], g["p99"] / 1000, m, label=False)
-            log_axis(ax, "x")
-            log_axis(ax, "y")
-            ax.set_title(f"{df.loc[df['workload'] == wl, 'workload_label'].iloc[0]}, one-way delay {d:g} ms")
-            ax.set_xlabel("throughput (ops/s)")
-            if c == 0:
-                ax.set_ylabel("p99 latency (ms)")
-    fig.tight_layout()
-    fig_legend(fig)
-    p = save(fig, ctx.fig, "fig03_throughput_latency")
+                ev, ca = g[g["mode"] == "eventual"], g[g["mode"] == "causal"]
+                r = pw[(pw["exp"] == "e1_topology") & (pw["topology"] == topo) & (pw["workload"] == wl)]
+                cost = "--" if r.empty else pct(r["cost"].iloc[0])
+                if not r.empty and np.isfinite(r["cost_lo"].iloc[0]):
+                    cost += f" [{pct(r['cost_lo'].iloc[0])}, {pct(r['cost_hi'].iloc[0])}]"
+                cpu_e, cpu_c = ev["cpu_us_per_op"].mean(), ca["cpu_us_per_op"].mean()
+                b_e, b_c = ev["peer_bytes_per_op"].mean(), ca["peer_bytes_per_op"].mean()
+                rows.append([topo, WORKLOAD_SHORT[wl], ci_text(*mean_ci(ev["throughput"])[:2]),
+                             ci_text(*mean_ci(ca["throughput"])[:2]), cost,
+                             f"{cpu_e:.1f} / {cpu_c:.1f}", f"{b_e:.0f} / {b_c:.0f}",
+                             f"{ca['dep_entries_per_update'].mean():.2f}"])
+                if topo == "uniform":
+                    s = WORKLOAD_SHORT[wl]
+                    num(f"cpu{s}", 100 * (cpu_c / cpu_e - 1))
+                    num(f"bytes{s}", 100 * (b_c / b_e - 1))
+                    num(f"deps{s}", ca["dep_entries_per_update"].mean(), "{:.1f}")
+        table("overhead",
+              "Cost of causal consistency with sticky clients (E1): throughput in ops/s (mean $\\pm$ 95\\% CI "
+              "over runs), throughput cost of causal relative to eventual with 95\\% CI, CPU time and "
+              "inter-replica bytes per operation (eventual / causal), and dependency entries per update",
+              "llrrrrrr",
+              "Topology & Wl. & Eventual & Causal & Cost (\\%) & CPU $\\mu$s/op & Bytes/op & Deps \\\\",
+              rows)
+    lines += ["## Cost with sticky clients", "",
+              f"- Over all {len(pw)} sticky-client configurations (E1, E2, E3 with n = 0), causal throughput was "
+              f"**{NUM['ovhMin']}–{NUM['ovhMax']}%** below eventual "
+              f"({NUM['ovhSignificant']} of {len(pw)} differences significant after Holm correction).",
+              *[f"  - workload {WORKLOAD_SHORT[w]}: {NUM.get('ovh' + WORKLOAD_SHORT[w] + 'min', '--')}–"
+                f"{NUM.get('ovh' + WORKLOAD_SHORT[w] + 'max', '--')}%" for w in WORKLOAD_ORDER],
+              f"- Workload A in E1 and E2 only: {NUM['ovhAminOneTwo']}–{NUM['ovhAmaxOneTwo']}% (E3's sticky runs: "
+              + ", ".join(f"{r.topology} {pct(r.cost)}%" for r in pw[pw["exp"] == "e3_switching"].itertuples()) + ").",
+              f"- Topologies that satisfy the triangle inequality only: {NUM['ovhTImin']}–{NUM['ovhTImax']}%.",
+              f"- Uniform links, workload A: +{NUM.get('cpuA', '--')}% CPU and +{NUM.get('bytesA', '--')}% bytes per "
+              f"operation, {NUM.get('depsA', '--')} dependency entries per update.", ""]
 
-    t = []
-    for (wl, d, m), g in df[df["threads"] == df["threads"].max()].groupby(["workload_label", "delay_ms", "mode"]):
-        tm, th, n = mean_ci(g["throughput"])
-        lm, lh, _ = mean_ci(g["lat_p99_us"] / 1000)
-        t.append({"workload": wl, "delay (ms)": f"{d:g}", "mode": m, "throughput (ops/s)": fmt_ci(tm, th, 0),
-                  "p99 (ms)": fmt_ci(lm, lh, 2), "runs": n})
-    md = write_table(pd.DataFrame(t), ctx.tab, "tab04_throughput_peak",
-                     f"Throughput and p99 latency at {df['threads'].max()} clients (mean ± 95% CI over runs).")
-    return ("## E1 — Throughput vs latency\n\n" + ctx.figure(p, "Fig. 3/4: throughput vs p99 latency (log–log); "
-            "points along each line are 1, 4, 16 and 64 closed-loop clients, left to right.") + "\n" + md)
+
+# ── buffering: topologies and triangle sweep ─────────────────────────────────
+
+def prediction_accuracy(dfs: dict[str, pd.DataFrame], lines: list[str]) -> None:
+    c = pd.concat([d[d["mode"] == "causal"] for d in dfs.values()], ignore_index=True)
+    c = c.dropna(subset=["buffered_fraction", "predicted_held"])
+    if c.empty:
+        return
+    err = (c["predicted_held"] - c["buffered_fraction"]).abs()
+    r = float(np.corrcoef(c["predicted_held"], c["buffered_fraction"])[0, 1]) if len(c) > 2 else float("nan")
+    num("predRuns", len(c), "{:,}")
+    num("predMAE", 100 * err.mean(), "{:.2f}")
+    num("predMaxErr", 100 * err.max(), "{:.2f}")
+    num("predR", r, "{:.4f}")
+    lines += ["## Prediction of dependency waiting", "",
+              f"- Replaying each causal run's history through the buffer rules with the configured delays "
+              f"(no fitted parameter) predicts the measured share of buffered updates with a mean absolute error "
+              f"of **{NUM['predMAE']} percentage points** (max {NUM['predMaxErr']}, r = {NUM['predR']}) "
+              f"over {len(c)} causal runs.", ""]
+
+    fig, ax = plt.subplots(figsize=(3.2, 3.0))
+    exps = {"e1_topology": ("o", "E1 topologies"), "e2_triangle": ("s", "E2 triangle sweep"),
+            "e3_switching": ("^", "E3 switching")}
+    for exp, (mk, lab) in exps.items():
+        d = dfs.get(exp)
+        if d is None:
+            continue
+        d = d[d["mode"] == "causal"]
+        ax.scatter(100 * d["predicted_held"], 100 * d["buffered_fraction"], marker=mk, s=16,
+                   facecolor="none", edgecolor=COLOR["causal"], linewidth=0.8, label=lab)
+    hi = max(1.0, 100 * float(np.nanmax(c[["predicted_held", "buffered_fraction"]].values)) * 1.05)
+    ax.plot([0, hi], [0, hi], color=MUTED, linestyle=":", linewidth=1)
+    ax.set_xlim(0, hi), ax.set_ylim(0, hi)
+    ax.set_xlabel("predicted held deliveries (%)")
+    ax.set_ylabel("measured buffered updates (%)")
+    ax.legend(loc="upper left")
+    save(fig, OUTFIG, "fig_prediction")
 
 
-# ── E2: delay sweep ──────────────────────────────────────────────────────────
+def replay_detail(dfs: dict[str, pd.DataFrame], lines: list[str]) -> None:
+    """Replay error where dependency waiting can occur, and the replay of eventual-mode traces.
 
-def e2(ctx: Ctx, df: pd.DataFrame) -> str:
-    df = ok_runs(ctx, df, "E2")
-    a = df[df["workload"] == "workload_a"]
-    fig, axes = plt.subplots(1, 3, figsize=(7.0, 2.3))
-    for ax, col, title, k in [(axes[0], "read_p50_us", "read p50", 2), (axes[1], "update_p50_us", "write p50", 4)]:
-        for m in MODES:
-            g = agg(a[a["mode"] == m], ["delay_ms"], col).sort_values("delay_ms")
-            if not g.empty:
-                mode_line(ax, g["delay_ms"], g["mean"] / 1000, m, err=g["ci"] / 1000, label=False)
-        d = np.array(sorted(a["delay_ms"].unique()), float)
-        d = d[d > 0]
-        if len(d):
-            ax.plot(d, k * d, color=MUTED, linestyle=":", linewidth=1)
-            ax.annotate(f"model {k}d", (d[-1], k * d[-1]), textcoords="offset points", xytext=(-30, 4), fontsize=6, color=MUTED)
-        log_axis(ax, "y")
-        ax.set_xlabel("one-way delay d (ms)")
-        ax.set_ylabel("latency (ms)")
-        ax.set_title(f"Workload A: {title}")
-    ax = axes[2]
-    for m in MODES:
-        g = agg(a[a["mode"] == m], ["delay_ms"], "throughput").sort_values("delay_ms")
-        if not g.empty:
-            mode_line(ax, g["delay_ms"], g["mean"], m, err=g["ci"], label=False)
-    log_axis(ax, "y")
-    ax.set_xlabel("one-way delay d (ms)")
-    ax.set_ylabel("throughput (ops/s)")
-    ax.set_title("Workload A: throughput")
-    from matplotlib.lines import Line2D
-    fig.tight_layout()
-    fig_legend(fig, [Line2D([], [], color=MUTED, linestyle=":", linewidth=1, label="ABD model")])
-    p = save(fig, ctx.fig, "fig05_latency_vs_delay")
+    predMAE averages over every causal run, most of which (triangle inequality holds) predict and
+    measure ~0; the macros here restrict it to runs on topologies that violate the triangle inequality
+    (tiv_pairs > 0: E1 asym6, E2 k > 2). The replay is also run on every eventual-mode history: it
+    predicts what a causal buffer would have held given that trace; per configuration it is compared
+    with the causal runs' measured share."""
+    parts = []
+    for exp, d in dfs.items():
+        d = d.copy()
+        d["exp"] = exp
+        parts.append(d)
+    a = pd.concat(parts, ignore_index=True)
+    if "tiv_pairs" not in a or a["tiv_pairs"].isna().all():
+        return
+    a["tiv"] = a["tiv_pairs"].fillna(0) > 0
+    sticky = a["switch_every"].fillna(0) == 0
+    c = a[(a["mode"] == "causal")].dropna(subset=["buffered_fraction", "predicted_held"])
+    # "Ti": sticky clients on topologies that satisfy the triangle inequality (claim: no waiting)
+    ct, cn = c[c["tiv"]], c[~c["tiv"] & sticky.loc[c.index]]
+    if not ct.empty:
+        err = (ct["predicted_held"] - ct["buffered_fraction"]).abs()
+        num("predTivRuns", len(ct), "{:,}")
+        num("predTivMAE", 100 * err.mean(), "{:.2f}")
+        num("predTivMaxErr", 100 * err.max(), "{:.2f}")
+        num("predTivRelErr", 100 * (err / ct["buffered_fraction"].where(ct["buffered_fraction"] > 0)).mean(), "{:.1f}")
+        num("predTivR", float(np.corrcoef(ct["predicted_held"], ct["buffered_fraction"])[0, 1])
+            if len(ct) > 2 else float("nan"), "{:.4f}")
+    if not cn.empty:
+        num("predTiRuns", len(cn), "{:,}")
+        num("predTiMaxMeasured", 100 * cn["buffered_fraction"].max(), "{:.3f}")
+        num("predTiMaxPred", 100 * cn["predicted_held"].max(), "{:.3f}")
+        num("predTiHeldRuns", int((cn["buffered_fraction"] > 0).sum()), "{:,}")
 
-    # H1: regression slopes of p50 latency (ms) on delay (ms).
-    facts = []
-    for m in MODES:
-        for col, name, expect in [("read_p50_us", "read", {"strong": 2}), ("update_p50_us", "write", {"strong": 4})]:
-            g = a[a["mode"] == m].dropna(subset=[col])
-            if g["delay_ms"].nunique() < 2:
+    e = a[a["mode"] == "eventual"].dropna(subset=["predicted_held"])
+    et, en = e[e["tiv"]], e[~e["tiv"] & sticky.loc[e.index]]
+    if not en.empty:
+        num("evReplayTiMax", 100 * en["predicted_held"].max(), "{:.3f}")
+    rows, cfg_err = [], []
+    keys = ["exp", "topology", "workload", "switch_every"]
+    for key, g in a[a["tiv"]].groupby(keys):
+        exp, topo, wl, n = key
+        gc, ge = g[g["mode"] == "causal"], g[g["mode"] == "eventual"]
+        if gc.empty or ge.empty:
+            continue
+        meas = gc["buffered_fraction"].mean()
+        evp = ge["predicted_held"].mean()
+        cfg_err.append(abs(evp - meas))
+        perr = (gc["predicted_held"] - gc["buffered_fraction"]).abs()
+        label = f"E2 $k={kfactor(topo):g}$" if exp == "e2_triangle" else \
+            f"{exp.split('_')[0].upper()} {topo} {WORKLOAD_SHORT.get(wl, wl)}"
+        viol = ge["causal_violations"].fillna(0)
+        rows.append([label, ci_text(*[100 * v for v in mean_ci(gc["buffered_fraction"])[:2]], d=2),
+                     f"{100 * gc['predicted_held'].mean():.2f}", f"{100 * perr.mean():.2f} / {100 * perr.max():.2f}",
+                     f"{100 * evp:.2f}", f"{100 * ge['predicted_overtaking'].mean():.2f}",
+                     f"{(viol > 0).sum()}/{len(viol)}", f"{viol.mean():,.0f}"])
+    if rows:
+        table("replay",
+              "Replay prediction where dependency waiting can occur (topologies that violate the triangle "
+              "inequality; sticky clients). Causal runs: share of updates the buffer held (mean $\\pm$ 95\\% CI), "
+              "the replay of the same runs' histories, and its absolute error (mean / max over runs, percentage "
+              "points). Eventual runs: the replay of their histories (what a causal buffer would have held; "
+              "deliveries that overtake a dependency) and the causal anomalies observed",
+              "lrrrrrrr",
+              "& \\multicolumn{3}{c}{Causal: held (\\%)} & \\multicolumn{2}{c}{Eventual trace: replay (\\%)} "
+              "& \\multicolumn{2}{c}{Eventual: causal viol.} \\\\\n"
+              "\\cmidrule(lr){2-4}\\cmidrule(lr){5-6}\\cmidrule(lr){7-8}\n"
+              "Configuration & measured & replay & error & held & overtaking & runs & per run \\\\",
+              rows)
+    if cfg_err:
+        num("evReplayRuns", len(et), "{:,}")
+        num("evReplayCfgs", len(cfg_err), "{:,}")
+        num("evReplayCfgMAE", 100 * float(np.mean(cfg_err)), "{:.2f}")
+        num("evReplayCfgMaxErr", 100 * float(np.max(cfg_err)), "{:.2f}")
+    if len(et) > 2:
+        rho = stats.spearmanr(et["predicted_overtaking"], et["causal_violations"].fillna(0))[0]
+        num("evReplayViolRho", rho, "{:.2f}")
+    if not ct.empty:
+        lines += [f"- Where waiting can occur (triangle inequality violated, {NUM['predTivRuns']} causal runs): "
+                  f"replay error {NUM['predTivMAE']} percentage points on average (max {NUM['predTivMaxErr']}, "
+                  f"{NUM['predTivRelErr']}% of the measured share, r = {NUM['predTivR']}). With sticky clients on "
+                  f"topologies that satisfy it ({NUM.get('predTiRuns', '--')} runs) the replay predicts at most "
+                  f"{NUM.get('predTiMaxPred', '--')}% "
+                  f"and the buffer held at most {NUM.get('predTiMaxMeasured', '--')}% "
+                  f"(in {NUM.get('predTiHeldRuns', '--')} runs at least one update).",
+                  f"- Replaying the eventual-mode histories predicts the causal runs' held share per configuration "
+                  f"within {NUM.get('evReplayCfgMAE', '--')} points on average (max {NUM.get('evReplayCfgMaxErr', '--')}, "
+                  f"{NUM.get('evReplayCfgs', '--')} configurations); for sticky clients on topologies that satisfy the "
+                  f"triangle inequality it predicts at most {NUM.get('evReplayTiMax', '--')}%. Spearman correlation of predicted overtaking "
+                  f"with eventual's causal violations: {NUM.get('evReplayViolRho', '--')}. Table: `tables/replay.md`.", ""]
+
+
+def topology_table(dfs: dict[str, pd.DataFrame]) -> None:
+    e1 = dfs.get("e1_topology")
+    if e1 is None:
+        return
+    rows = []
+    for topo in ["uniform", "geo3", "asym6"]:
+        for wl in WORKLOAD_ORDER:
+            g = e1[(e1["topology"] == topo) & (e1["workload"] == wl)]
+            if g.empty:
                 continue
-            r = stats.linregress(g["delay_ms"], g[col] / 1000)
-            exp = expect.get(m, 0)
-            facts.append((f"{m} {name}: slope of p50 vs d (model {exp})",
-                          f"{r.slope:.2f} (95% CI ± {1.96 * r.stderr:.2f}), intercept {r.intercept:.2f} ms, R² {r.rvalue**2:.3f}"))
-
-    rows = []
-    for (wl, d, m), g in df.groupby(["workload_label", "delay_ms", "mode"]):
-        rm, rh, n = mean_ci(g["read_p50_us"] / 1000)
-        wm, wh, _ = mean_ci(g["update_p50_us"] / 1000)
-        tm, th, _ = mean_ci(g["throughput"])
-        rows.append({"workload": wl, "d (ms)": f"{d:g}", "mode": m, "read p50 (ms)": fmt_ci(rm, rh, 2),
-                     "write p50 (ms)": fmt_ci(wm, wh, 2), "throughput (ops/s)": fmt_ci(tm, th, 0), "runs": n})
-    md = write_table(pd.DataFrame(rows), ctx.tab, "tab05_latency_vs_delay",
-                     "Latency and throughput vs one-way delay (mean ± 95% CI).")
-    pw = pairwise_modes(df, "throughput", ["workload", "delay_ms"])
-    if not pw.empty:
-        pw2 = pw.assign(**{"delay (ms)": pw["delay_ms"].map(lambda v: f"{v:g}"),
-                           "throughput ratio a/b [95% CI]": [f"{r:.3f} [{lo:.3f}, {hi:.3f}]" for r, lo, hi in zip(pw["ratio"], pw["lo"], pw["hi"])],
-                           "p (Holm)": pw["p_holm"].map(lambda v: f"{v:.2g}")})[["workload", "delay (ms)", "a", "b", "throughput ratio a/b [95% CI]", "p (Holm)"]]
-        md += "\n" + write_table(pw2, ctx.tab, "tab09_pairwise_throughput",
-                                 "Pairwise throughput comparison: ratio of geometric means with 95% CI (Welch t on log throughput, Holm-adjusted p over all comparisons).")
-    return ("## E2 — Latency vs network delay (H1)\n\n" + ctx.figure(p, "Fig. 5/6: p50 read and write latency and throughput "
-            "vs one-way delay, Workload A; dotted grey lines are the ABD model (read 2d, write 4d).")
-            + "\n" + facts_table(facts) + "\n" + md)
+            ev, ca = g[g["mode"] == "eventual"], g[g["mode"] == "causal"]
+            viol = ev["causal_violations"].fillna(0)
+            rows.append([topo, WORKLOAD_SHORT[wl], "yes" if g["tiv_pairs"].max() > 0 else "no",
+                         ci_text(*[100 * v for v in mean_ci(ca["buffered_fraction"])[:2]], d=2),
+                         f"{100 * ca['predicted_held'].mean():.2f}",
+                         f"{ev['visibility_p50_us'].mean() / 1e3:.1f} / {ca['visibility_p50_us'].mean() / 1e3:.1f}",
+                         f"{ev['visibility_p99_us'].mean() / 1e3:.1f} / {ca['visibility_p99_us'].mean() / 1e3:.1f}",
+                         f"{(viol > 0).sum()}/{len(viol)}", f"{viol.mean():,.0f}"])
+        g = e1[(e1["topology"] == topo) & (e1["mode"] == "causal")]
+        if not g.empty:
+            num(f"buf{ {'uniform': 'Uni', 'geo3': 'Geo', 'asym6': 'AsymSix'}[topo]}max", 100 * g["buffered_fraction"].max(), "{:.2f}")
+    table("topology",
+          "Dependency waiting depends on the triangle inequality, not on the size of the delays (E1, sticky "
+          "clients): share of updates held in the causal buffer (measured and predicted), update visibility "
+          "(eventual / causal, ms) and causal anomalies of eventual consistency",
+          "llcrrrrrr",
+          "& & Triangle & \\multicolumn{2}{c}{Causal: buffered (\\%)} & Visibility & Visibility "
+          "& \\multicolumn{2}{c}{Eventual: causal viol.} \\\\\n"
+          "\\cmidrule(lr){4-5}\\cmidrule(lr){8-9}\n"
+          "Topology & Wl. & violated & measured & predicted & p50 (ms) & p99 (ms) & runs & per run \\\\",
+          rows)
 
 
-# ── cost per operation (from E2) ─────────────────────────────────────────────
-
-def cost(ctx: Ctx, df: pd.DataFrame) -> str:
-    df = ok_runs(ctx, df, "E2")
-    a = df[df["workload"] == "workload_a"]
-    delays = [d for d in [0.0, 10.0] if d in set(a["delay_ms"])]
-    if not delays:
-        return ""
-    metrics = [("cpu_us_per_op", "CPU per op (µs, all replicas)"), ("peer_msgs_per_op", "inter-replica messages per op"),
-               ("peer_bytes_per_op", "inter-replica bytes per op")]
-    fig, axes = plt.subplots(1, 3, figsize=(7.0, 2.1))
-    width = 0.8 / len(MODES)
-    for ax, (col, title) in zip(axes, metrics):
-        for i, m in enumerate(MODES):
-            g = agg(a[a["mode"] == m], ["delay_ms"], col).set_index("delay_ms").reindex(delays)
-            x = np.arange(len(delays)) + (i - 1) * width
-            ax.bar(x, g["mean"], width * 0.9, color=COLOR[m],
-                   yerr=g["ci"].fillna(0), error_kw={"elinewidth": 0.8, "ecolor": INK2, "capsize": 0})
-        ax.set_xticks(range(len(delays)), [f"d = {d:g} ms" for d in delays])
-        ax.set_title(title)
-        ax.grid(axis="x", visible=False)
-    fig.tight_layout()
-    fig_legend(fig, patches=True)
-    p = save(fig, ctx.fig, "fig09_cost_per_op")
-    rows = []
-    for (d, m), g in a[a["delay_ms"].isin(delays)].groupby(["delay_ms", "mode"]):
-        r = {"d (ms)": f"{d:g}", "mode": m}
-        for col, title in metrics + [("dep_entries_per_update", "dependency entries per update")]:
-            mm, hh, _ = mean_ci(g[col])
-            r[title] = fmt_ci(mm, hh, 2)
-        rows.append(r)
-    md = write_table(pd.DataFrame(rows), ctx.tab, "tab03_cost_per_op", "Resource cost per client operation, Workload A.")
-    return "### Cost per operation\n\n" + ctx.figure(p, "Fig. 9: CPU, messages and bytes per client operation.") + "\n" + md
-
-
-# ── E3: causal cost ──────────────────────────────────────────────────────────
-
-TOPO_ORDER = ["uniform", "asym3", "asym6", "geo3"]
-
-
-def e3(ctx: Ctx, df: pd.DataFrame, exp_dir: Path) -> str:
-    df = ok_runs(ctx, df, "E3")
-    topos = [t for t in TOPO_ORDER if t in set(df["topology"])]
-    a = df[(df["workload"] == "workload_a")]
-    fig, axes = plt.subplots(1, 3, figsize=(7.0, 2.2))
-    width = 0.38
-    for i, m in enumerate(["eventual", "causal"]):
-        g = agg(a[(a["mode"] == m) & (a["affinity"] == "sticky")], ["topology"], "visibility_p99_us").set_index("topology").reindex(topos)
-        axes[0].bar(np.arange(len(topos)) + (i - 0.5) * width, g["mean"] / 1000, width * 0.9, color=COLOR[m], label=m,
-                    yerr=(g["ci"] / 1000).fillna(0), error_kw={"elinewidth": 0.8, "ecolor": INK2})
-    axes[0].set_title("p99 update visibility (ms), sticky, A")
-    c = a[(a["mode"] == "causal") & (a["affinity"] == "sticky")]
-    g = agg(c, ["topology"], "buffered_fraction").set_index("topology").reindex(topos)
-    axes[1].bar(range(len(topos)), g["mean"] * 100, 0.5, color=COLOR["causal"], yerr=(g["ci"] * 100).fillna(0),
-                error_kw={"elinewidth": 0.8, "ecolor": INK2})
-    axes[1].set_title("updates held in causal buffer (%)")
-    r = a[(a["mode"] == "causal") & (a["affinity"] == "random")]
-    g = agg(r, ["topology"], "session_wait_p99_us").set_index("topology").reindex(topos)
-    axes[2].bar(range(len(topos)), g["mean"] / 1000, 0.5, color=COLOR["causal"], yerr=(g["ci"] / 1000).fillna(0),
-                error_kw={"elinewidth": 0.8, "ecolor": INK2})
-    axes[2].set_title("p99 session wait, migrating clients (ms)")
-    for ax in axes:
-        ax.set_xticks(range(len(topos)), topos)
-        ax.grid(axis="x", visible=False)
-    fig.tight_layout()
-    fig_legend(fig, modes=["eventual", "causal"], patches=True)
-    p1 = save(fig, ctx.fig, "fig08_causal_cost")
-
-    # Visibility CDFs from histograms, merged over repetitions.
-    hists: dict[tuple[str, str], list[dict]] = {}
-    for s in load_summaries(exp_dir):
-        run = run_of(s)
-        if s.get("error") or Path(run["workload"]).stem != "workload_a" or run["affinity"] != "sticky":
-            continue
-        for n in s.get("nodes") or []:
-            hists.setdefault((run["mode"], run["topology"]), []).append(n["histograms"]["visibility_ns"])
-    shown = [t for t in ["uniform", "asym6", "geo3"] if t in topos]
-    fig, axes = plt.subplots(1, len(shown), figsize=(7.0, 2.1), squeeze=False)
-    for ax, t in zip(axes[0], shown):
-        for m in ["eventual", "causal"]:
-            v, cdf = hist_cdf(merge_hist(hists.get((m, t), [])))
-            if len(v):
-                ax.plot(v / 1e6, cdf, color=COLOR[m], linestyle=DASH[m], label=m)
-        ax.set_title(f"topology {t}")
-        ax.set_xlabel("update visibility latency (ms)")
-        ax.set_ylim(0, 1.01)
-    axes[0][0].set_ylabel("CDF")
-    fig.tight_layout()
-    fig_legend(fig, modes=["eventual", "causal"], markers=False)
-    p2 = save(fig, ctx.fig, "fig07_visibility_cdf")
-
-    rows = []
-    for (t, m, aff), g in a.groupby(["topology", "mode", "affinity"]):
-        row = {"topology": t, "mode": m, "affinity": aff}
-        for col, name, k in [("throughput", "throughput (ops/s)", 1), ("visibility_p50_us", "visibility p50 (ms)", 1e-3),
-                             ("visibility_p99_us", "visibility p99 (ms)", 1e-3), ("buffered_fraction", "buffered (%)", 100),
-                             ("session_wait_p99_us", "session wait p99 (ms)", 1e-3), ("peer_bytes_per_op", "bytes/op", 1)]:
-            mm, hh, _ = mean_ci(g[col] * k)
-            row[name] = fmt_ci(mm, hh, 1 if k != 1e-3 else 2)
-        rows.append(row)
-    md = write_table(pd.DataFrame(rows), ctx.tab, "tab07_causal_cost", "Causal-consistency cost decomposition, Workload A.")
-    return ("## E3 — Where causal consistency's cost comes from (H2)\n\n" +
-            ctx.figure(p1, "Fig. 8: visibility, buffering and session-wait cost of causal mode by topology.") + "\n" +
-            ctx.figure(p2, "Fig. 7: update-visibility CDFs, eventual vs causal.") + "\n" + md)
-
-
-# ── E4: anomaly matrix ───────────────────────────────────────────────────────
-
-CHECKS = [("nonlin_keys", "non-linearizable\nkeys"), ("causal_violation_rate", "causal violations\n(per read)"),
-          ("ryw_rate", "read-your-writes\nviolations"), ("mr_rate", "monotonic-read\nviolations"),
-          ("stale_rate", "stale reads\n(per read)")]
-
-
-def e4(ctx: Ctx, df: pd.DataFrame, exp_dir: Path) -> str:
-    df = ok_runs(ctx, df, "E4")
-    df["nonlin_keys"] = df["lin_illegal"] / df["lin_keys"]
-    groups = [(m, aff) for m in MODES for aff in ["sticky", "random"] if ((df["mode"] == m) & (df["affinity"] == aff)).any()]
-    mat = np.full((len(groups), len(CHECKS)), np.nan)
-    for i, (m, aff) in enumerate(groups):
-        g = df[(df["mode"] == m) & (df["affinity"] == aff)]
-        for j, (col, _) in enumerate(CHECKS):
-            mat[i, j] = g[col].mean()
-    fig, ax = plt.subplots(figsize=(7.0, 0.32 * len(groups) + 0.9))
-    from matplotlib.colors import LinearSegmentedColormap, PowerNorm
-    cmap = LinearSegmentedColormap.from_list("seq", SEQ)
-    ax.imshow(np.nan_to_num(mat), cmap=cmap, norm=PowerNorm(0.4, vmin=0, vmax=max(1e-9, np.nanmax(mat))), aspect="auto")
-    for i in range(len(groups)):
-        for j in range(len(CHECKS)):
-            v = mat[i, j]
-            pct = 100 * v
-            txt = ("–" if not np.isfinite(v) else "0" if v == 0 else
-                   f"{pct:.0f}%" if pct >= 10 else f"{pct:.1f}%" if pct >= 1 else f"{pct:.2g}%")
-            ax.text(j, i, txt, ha="center", va="center", fontsize=7.5,
-                    color="white" if np.isfinite(v) and v > 0.25 * np.nanmax(mat) else "#0b0b0b")
-    ax.set_xticks(range(len(CHECKS)), [c[1] for c in CHECKS], rotation=0, fontsize=7)
-    ax.set_yticks(range(len(groups)), [f"{m}, {aff} clients" for m, aff in groups])
-    ax.grid(False)
-    # 2 px surface gaps between cells
-    ax.set_xticks(np.arange(len(CHECKS) + 1) - 0.5, minor=True)
-    ax.set_yticks(np.arange(len(groups) + 1) - 0.5, minor=True)
-    ax.grid(which="minor", color="white", linewidth=2)
-    ax.tick_params(which="minor", length=0)
-    for s in ax.spines.values():
-        s.set_visible(False)
-    ax.tick_params(length=0)
-    ax.xaxis.tick_top()
-    fig.tight_layout()
-    p1 = save(fig, ctx.fig, "fig10_anomaly_matrix")
-
-    # t-staleness CDFs.
-    th: dict[str, list[dict]] = {}
-    for s in load_summaries(exp_dir):
-        v = s.get("verify")
-        if v and not s.get("error"):
-            th.setdefault(run_of(s)["mode"], []).append(v["staleness"]["t_staleness_hist"])
-    fig, ax = plt.subplots(figsize=(3.4, 2.1))
-    for m in ["eventual", "causal"]:
-        v, c = hist_cdf(merge_hist(th.get(m, [])))
-        if len(v):
-            ax.plot(v / 1e6, c, color=COLOR[m], linestyle=DASH[m], label=m)
-    ax.set_xscale("symlog", linthresh=1)
-    ax.set_xlabel("t-staleness of stale reads (ms)")
-    ax.set_ylabel("CDF")
-    ax.legend(loc="lower right")
-    fig.tight_layout()
-    p2 = save(fig, ctx.fig, "fig11_staleness_cdf")
-
-    rows = []
-    for (m, aff, topo), g in df.groupby(["mode", "affinity", "topology"]):
-        lin = g["linearizable"].astype(str).str.lower().eq("true")
-        rows.append({"mode": m, "clients": aff, "topology": topo, "runs": len(g),
-                     "linearizable runs": f"{int(lin.sum())}/{len(g)}",
-                     "causal viol.": int(g["causal_violations"].sum()), "RYW viol.": int(g["ryw_violations"].sum()),
-                     "MR viol.": int(g["mr_violations"].sum()),
-                     "stale reads (%)": fmt_ci(*mean_ci(100 * g["stale_rate"])[:2], 2),
-                     "unknown keys": int(g["lin_unknown"].fillna(0).sum()),
-                     "histories capped": f"{int(g['history_truncated'].astype(str).str.lower().eq('true').sum())}/{len(g)}"})
-    md = write_table(pd.DataFrame(rows), ctx.tab, "tab06_anomalies",
-                     "Anomalies found by the history checkers (sums over runs). Capped histories were verified on their "
-                     "first 400 000 operations; dropping operations cannot create violations, so counts are lower bounds.")
-    facts = []
-    for m in MODES:
-        g = df[df["mode"] == m]
-        if g.empty:
-            continue
-        lin = g["linearizable"].astype(str).str.lower().eq("true")
-        facts.append((f"{m}: runs linearizable / causal violations / session violations",
-                      f"{int(lin.sum())}/{len(g)} / {int(g['causal_violations'].sum())} / "
-                      f"{int(g['ryw_violations'].sum() + g['mr_violations'].sum())}"))
-    return ("## E4 — Anomaly matrix (H3)\n\n" + ctx.figure(p1, "Fig. 10: anomaly rates per mode and client affinity "
-            "(mean over runs; 0 = never observed).") + "\n" + ctx.figure(p2, "Fig. 11: how stale the stale reads were.")
-            + "\n" + facts_table(facts) + "\n" + md)
-
-
-# ── E5: partition ────────────────────────────────────────────────────────────
-
-def e5(ctx: Ctx, df: pd.DataFrame, exp_dir: Path) -> str:
-    df = ok_runs(ctx, df, "E5")
-    series: dict[str, dict[str, list[np.ndarray]]] = {}
-    part = None
-    for s in load_summaries(exp_dir):
-        if s.get("error"):
-            continue
-        run, b = run_of(s), s["bench"]
-        part = run.get("partition") or part
-        homes = b.get("timeline_by_home") or []
-        if not homes:
-            continue
-        n = max(len(h) for h in homes)
-
-        def ok(h):
-            return np.array([x["ok"] for x in h] + [0] * (n - len(h)), float) * 10  # per 100 ms → ops/s
-        iso = int(run["partition"].split("@")[0]) - 1 if run.get("partition") else len(homes) - 1
-        maj = sum(ok(h) for i, h in enumerate(homes) if i != iso)
-        d = series.setdefault(run["mode"], {"majority side": [], "isolated replica": []})
-        d["majority side"].append(maj)
-        d["isolated replica"].append(ok(homes[iso]))
-    modes = [m for m in MODES if m in series]
-    if not modes:
-        return ""
-    fig, axes = plt.subplots(1, len(modes), figsize=(7.0, 2.1), sharey=False, squeeze=False)
-    frm = to = None
-    if part:
-        span = part.split("@")[1].split("-")
-        frm, to = (go_seconds(x) for x in span)
-    for ax, m in zip(axes[0], modes):
-        top = 0.0
-        for side, ls in [("majority side", "-"), ("isolated replica", "--")]:
-            arrs = series[m][side]
-            n = min(len(x) for x in arrs) - 1  # drop the final, partial 100 ms slice
-            y = np.mean([x[:n] for x in arrs], axis=0)
-            top = max(top, float(y.max()) if len(y) else 0)
-            ax.plot(np.arange(n) / 10, y, color=COLOR[m], linestyle=ls, linewidth=1.2)
-        ax.set_ylim(0, top * 1.15 if top > 0 else 1)
-        if frm is not None:
-            ax.axvspan(frm, to, color="#f0efec", zorder=0)
-            ax.text((frm + to) / 2, top * 1.12, "partition", ha="center", va="top", fontsize=6.5, color=MUTED)
-        ax.set_title(m)
-        ax.set_xlabel("time (s)")
-    axes[0][0].set_ylabel("successful ops/s")
-    from matplotlib.lines import Line2D
-    fig.tight_layout()
-    fig.legend(handles=[Line2D([], [], color=INK2, linestyle="-", linewidth=1.2, label="clients of replicas 1–2 (majority side)"),
-                        Line2D([], [], color=INK2, linestyle="--", linewidth=1.2, label="clients of replica 3 (isolated)")],
-               loc="lower center", bbox_to_anchor=(0.5, 1.0), ncol=2, frameon=False)
-    p = save(fig, ctx.fig, "fig12_partition_timeline")
-
-    rows = []
-    for m in modes:
-        g = df[df["mode"] == m]
-        av = {}
-        for side in ["majority side", "isolated replica"]:
-            arrs = series[m][side]
-            vals = []
-            for x in arrs:
-                if frm is not None:
-                    before = x[int(2 * 10):int(frm * 10)].mean() if frm > 2 else x[: int(frm * 10)].mean()
-                    during = x[int(frm * 10) + 5:int(to * 10)].mean()
-                    vals.append(100 * during / before if before > 0 else np.nan)
-            av[side] = mean_ci(vals)
-        rec = {}
-        for side in ["majority side", "isolated replica"]:
-            vals = []
-            for x in series[m][side]:
-                if frm is None:
-                    continue
-                before = x[min(20, int(frm * 10) - 1):int(frm * 10)].mean()
-                after = x[int(to * 10):]
-                ok = np.nonzero(after >= 0.9 * before)[0]
-                # recovery: from the heal until a 100 ms slice is back within 10% of the pre-partition rate
-                vals.append(ok[0] / 10 if len(ok) else np.nan)
-            rec[side] = mean_ci(vals)
-        lin = g["linearizable"].astype(str).str.lower().eq("true")
-        rows.append({"mode": m, "majority throughput during partition (% of before)": fmt_ci(*av["majority side"][:2], 0),
-                     "isolated replica (% of before)": fmt_ci(*av["isolated replica"][:2], 0),
-                     "recovery after heal, majority / isolated (s)": f"{fmt_ci(*rec['majority side'][:2], 1)} / {fmt_ci(*rec['isolated replica'][:2], 1)}",
-                     "linearizable runs": f"{int(lin.sum())}/{len(g)}" if g["lin_keys"].notna().any() else "–",
-                     "causal viol.": int(g["causal_violations"].sum())})
-    md = write_table(pd.DataFrame(rows), ctx.tab, "tab08_partition", "Availability during a partition isolating replica 3.")
-    return ("## E5 — Partition (H4)\n\n" + ctx.figure(p, "Fig. 12: successful operations per second on each side "
-            "of the partition (mean over runs).") + "\n" + md)
-
-
-# ── E8: triangle-inequality sweep ────────────────────────────────────────────
-
-def e8(ctx: Ctx, df: pd.DataFrame) -> str:
-    df = ok_runs(ctx, df, "E8")
-    df["k"] = df["topology"].str.replace("asym", "", regex=False).astype(float)
-    ks = sorted(df["k"].unique())
-    fig, axes = plt.subplots(1, 3, figsize=(7.0, 2.2))
-    c = df[df["mode"] == "causal"]
-    g = agg(c, ["k"], "buffered_fraction").sort_values("k")
-    mode_line(axes[0], g["k"], g["mean"] * 100, "causal", err=g["ci"] * 100, label=False)
-    axes[0].set_title("updates held in causal buffer (%)")
-    for m in ["eventual", "causal"]:
-        g = agg(df[df["mode"] == m], ["k"], "visibility_p50_us").sort_values("k")
-        mode_line(axes[1], g["k"], g["mean"] / 1000, m, err=g["ci"] / 1000, label=False)
-    axes[1].set_title("median update visibility (ms)")
-    e = df[df["mode"] == "eventual"]
-    g = agg(e, ["k"], "causal_violations").sort_values("k")
-    mode_line(axes[2], g["k"], g["mean"], "eventual", err=g["ci"], label=False)
-    axes[2].set_title("eventual: causal violations per run")
-    for ax in axes:
-        ax.axvline(2, color=MUTED, linestyle=":", linewidth=1)
-        ax.set_xlabel("slow-link factor k  (d13 = k·d)")
-        ax.set_ylim(bottom=0)
-    # Counts span 0 to ~1000: symmetric log keeps zero at zero and shows each decade.
-    from matplotlib.ticker import FuncFormatter
-    axes[2].set_yscale("symlog", linthresh=1)
-    axes[2].set_ylim(0, max(1.0, float((g["mean"] + g["ci"].fillna(0)).max())) * 2)
-    axes[2].yaxis.set_major_formatter(FuncFormatter(lambda v, _p: f"{v:g}"))
-    fig.tight_layout()
-    fig_legend(fig, modes=["eventual", "causal"])
-    p = save(fig, ctx.fig, "fig15_triangle_sweep")
-
-    rows, facts = [], []
+def triangle(dfs: dict[str, pd.DataFrame], lines: list[str]) -> None:
+    e2 = dfs.get("e2_triangle")
+    if e2 is None:
+        return
+    e2 = e2.copy()
+    e2["k"] = e2["topology"].map(kfactor)
+    ks = sorted(e2["k"].dropna().unique())
+    ca, ev = e2[e2["mode"] == "causal"], e2[e2["mode"] == "eventual"]
+    rows, series = [], []
     for k in ks:
-        row = {"k": f"{k:g}", "TIV": "yes" if k > 2 else "no"}
-        gc, ge = c[c["k"] == k], e[e["k"] == k]
-        bm, bh, n = mean_ci(100 * gc["buffered_fraction"])
-        row["causal buffered (%)"] = fmt_ci(bm, bh, 2)
-        row["causal visibility p50 (ms)"] = fmt_ci(*mean_ci(gc["visibility_p50_us"] / 1000)[:2], 2)
-        row["eventual visibility p50 (ms)"] = fmt_ci(*mean_ci(ge["visibility_p50_us"] / 1000)[:2], 2)
-        row["eventual runs with causal violations"] = f"{int((ge['causal_violations'] > 0).sum())}/{len(ge)}"
-        row["causal violations (causal mode)"] = int(gc["causal_violations"].sum())
-        rows.append(row)
-    no, yes = e[e["k"] <= 2], e[e["k"] > 2]
-    if len(no) and len(yes):
-        a, b = int((yes["causal_violations"] > 0).sum()), int((no["causal_violations"] > 0).sum())
-        p_f = stats.fisher_exact([[a, len(yes) - a], [b, len(no) - b]]).pvalue
-        facts.append(("eventual runs with causal violations, k > 2 vs k ≤ 2", f"{a}/{len(yes)} vs {b}/{len(no)} (Fisher exact p = {p_f:.2g})"))
-    cb_no, cb_yes = c[c["k"] <= 2]["buffered_fraction"], c[c["k"] > 2]["buffered_fraction"]
-    if len(cb_no) and len(cb_yes):
-        facts.append(("causal buffered fraction, k ≤ 2 (max) vs k > 2 (min)", f"{100 * cb_no.max():.3f}% vs {100 * cb_yes.min():.2f}%"))
-    md = write_table(pd.DataFrame(rows), ctx.tab, "tab12_triangle_sweep",
-                     "Triangle-inequality sweep: one link k times slower (base 10 ms one-way), sticky clients, Workload A.")
-    return ("## E8 — Triangle-inequality sweep\n\n" + ctx.figure(p, "Fig. 15: causal buffering, visibility and eventual-mode "
-            "anomalies as one link slows down; the dotted line marks k = 2, beyond which the triangle inequality is violated.")
-            + "\n" + facts_table(facts) + "\n" + md)
+        c, e = ca[ca["k"] == k], ev[ev["k"] == k]
+        bm, bh, _ = mean_ci(c["buffered_fraction"])
+        viol = e["causal_violations"].fillna(0)
+        series.append(dict(k=k, buf=bm, buf_ci=bh, pred=c["predicted_held"].mean(), over=c["predicted_overtaking"].mean(),
+                           ceil=c["predicted_possible"].mean(), vis50c=c["visibility_p50_us"].mean() / 1e3,
+                           vis99c=c["visibility_p99_us"].mean() / 1e3, vis50e=e["visibility_p50_us"].mean() / 1e3,
+                           vis99e=e["visibility_p99_us"].mean() / 1e3, viol=viol.mean(), vruns=(viol > 0).sum(),
+                           n=len(viol), cviol=c["causal_violations"].fillna(0).sum()))
+        rows.append([f"{k:g}", "yes" if k > 2 else "no", ci_text(100 * bm, 100 * bh, d=2),
+                     f"{100 * c['predicted_held'].mean():.2f}", f"{100 * c['predicted_possible'].mean():.1f}",
+                     f"{e['visibility_p50_us'].mean() / 1e3:.1f} / {c['visibility_p50_us'].mean() / 1e3:.1f}",
+                     f"{(viol > 0).sum()}/{len(viol)}", f"{viol.mean():,.0f}", f"{int(c['causal_violations'].fillna(0).sum())}"])
+    table("triangle",
+          "The triangle-inequality threshold (E2): the link between replicas 1 and 3 is $k$ times slower than "
+          "the other two (10~ms one-way), sticky clients, workload A. Buffered: share of updates the causal "
+          "buffer held (mean $\\pm$ 95\\% CI over runs), the replay prediction, and the ceiling (share of "
+          "deliveries on origin--destination pairs that violate the triangle inequality)",
+          "lcrrrrrrr",
+          "& Triangle & \\multicolumn{3}{c}{Causal: buffered (\\%)} & Visibility p50 & "
+          "\\multicolumn{2}{c}{Eventual: causal viol.} & Causal \\\\\n"
+          "\\cmidrule(lr){3-5}\\cmidrule(lr){7-8}\n"
+          "$k$ & violated & measured & predicted & ceiling & ev./causal (ms) & runs & per run & viol. \\\\",
+          rows)
+
+    below, above = ca[ca["k"] <= 2], ca[ca["k"] > 2]
+    num("triMaxBelow", 100 * below["buffered_fraction"].max(), "{:.3f}")
+    num("triMinAbove", 100 * above["buffered_fraction"].min(), "{:.2f}")
+    num("triRunsBelow", len(below), "{:,}")
+    num("triRunsAbove", len(above), "{:,}")
+    s = pd.DataFrame(series).set_index("k")
+    if 2.0 in s.index and 2.25 in s.index and s.loc[2.0, "buf"] > 0:
+        num("triJump", s.loc[2.25, "buf"] / s.loc[2.0, "buf"], "{:,.0f}")
+    else:
+        num("triJump", "--")
+    for k in ks:
+        tag = word(k)
+        num(f"triBuf{tag}", 100 * s.loc[k, "buf"], "{:.2f}")
+        num(f"triPred{tag}", 100 * s.loc[k, "pred"], "{:.2f}")
+        num(f"triVis{tag}", s.loc[k, "vis50c"], "{:.1f}")
+        num(f"triOver{tag}", 100 * s.loc[k, "over"], "{:.2f}")
+        num(f"triViol{tag}", s.loc[k, "viol"], "{:,.0f}")
+        num(f"triVruns{tag}", f"{int(s.loc[k, 'vruns'])}/{int(s.loc[k, 'n'])}")
+    eb, ea = ev[ev["k"] <= 2], ev[ev["k"] > 2]
+    vb, va = int((eb["causal_violations"].fillna(0) > 0).sum()), int((ea["causal_violations"].fillna(0) > 0).sum())
+    num("triEvRunsBelow", f"{vb}/{len(eb)}")
+    num("triEvRunsAbove", f"{va}/{len(ea)}")
+    if len(eb) and len(ea):
+        p = stats.fisher_exact([[vb, len(eb) - vb], [va, len(ea) - va]])[1]
+        num("triFisherP", sci(p))
+    num("triCausalViol", int(ca["causal_violations"].fillna(0).sum()), "{:,}")
+    vis = ev["visibility_p50_us"] / 1e3
+    num("triEvVisMin", vis.min(), "{:.1f}")
+    num("triEvVisMax", vis.max(), "{:.1f}")
+    lines += ["## Triangle-inequality threshold (E2)", "",
+              f"- Every causal run with k ≤ 2 buffered at most **{NUM['triMaxBelow']}%** of updates; every run with "
+              f"k > 2 at least **{NUM['triMinAbove']}%** ({NUM['triRunsBelow']} and {NUM['triRunsAbove']} runs); "
+              f"the mean jumps {NUM['triJump']}× from k = 2 to k = 2.25.",
+              f"- Eventual mode showed causal violations in {NUM['triEvRunsBelow']} runs with k ≤ 2 and "
+              f"{NUM['triEvRunsAbove']} with k > 2 (Fisher p = {NUM.get('triFisherP', '--')}); causal mode: "
+              f"{NUM['triCausalViol']} violations.",
+              "", "| k | buffered % (measured) | predicted % | ceiling % | eventual runs with violations | per run |",
+              "|---|---|---|---|---|---|"]
+    lines += [f"| {k:g} | {100 * r.buf:.2f} | {100 * r.pred:.2f} | {100 * r.ceil:.1f} | {int(r.vruns)}/{int(r.n)} | {r.viol:,.0f} |"
+              for k, r in s.iterrows()]
+    if (s.index > 2).any():
+        num("triCeil", 100 * s.loc[s.index > 2, "ceil"].mean(), "{:.1f}")
+    lines += [""]
+
+    fig, axes = plt.subplots(1, 3, figsize=(7.2, 2.2))
+    kk = np.array(ks)
+    ax = axes[0]
+    ax.axvline(2, color=MUTED, linestyle=":", linewidth=1)
+    grid = np.linspace(min(ks), max(ks), 400)
+    ceil = float(s.loc[s.index > 2, "ceil"].mean()) if (s.index > 2).any() else 1 / 3
+    ax.plot(grid, [100 * ceil if g > 2 else 0 for g in grid], color=MUTED, linewidth=1, label="ceiling (triangle bound)")
+    ax.plot(kk, 100 * s["pred"], color=INK2, linestyle="--", linewidth=1, label="predicted (replay)")
+    ax.errorbar(kk, 100 * s["buf"], yerr=100 * s["buf_ci"].fillna(0), color=COLOR["causal"], marker=MARKER["causal"],
+                linestyle="none", markersize=4, capsize=2, label="measured")
+    ax.set_xlabel("slow-link factor $k$"), ax.set_ylabel("causal: updates buffered (%)")
+    ax.legend(loc="lower right", fontsize=6)
+    ax = axes[1]
+    ax.axvline(2, color=MUTED, linestyle=":", linewidth=1)
+    for mode, c50, c99 in [("eventual", "vis50e", "vis99e"), ("causal", "vis50c", "vis99c")]:
+        ax.plot(kk, s[c50], color=COLOR[mode], marker=MARKER[mode], linestyle=DASH[mode], markersize=4,
+                markeredgecolor="white", markeredgewidth=0.6)
+        ax.plot(kk, s[c99], color=COLOR[mode], linestyle=DASH[mode], linewidth=0.9, alpha=0.6)
+    ax.set_xlabel("slow-link factor $k$"), ax.set_ylabel("update visibility (ms)\np50 (markers), p99 (thin)")
+    ax = axes[2]
+    ax.axvline(2, color=MUTED, linestyle=":", linewidth=1)
+    ax.plot(kk, s["viol"], color=COLOR["eventual"], marker=MARKER["eventual"], markersize=4,
+            markeredgecolor="white", markeredgewidth=0.6, label="eventual")
+    ax.plot(kk, s["cviol"] / s["n"].clip(lower=1), color=COLOR["causal"], marker=MARKER["causal"], linestyle=DASH["causal"],
+            markersize=4, markeredgecolor="white", markeredgewidth=0.6, label="causal")
+    ax.set_yscale("symlog", linthresh=1)
+    ax.set_xlabel("slow-link factor $k$"), ax.set_ylabel("causal violations per run")
+    fig.legend(handles=mode_handles(), loc="lower center", bbox_to_anchor=(0.5, 1.0), ncol=2, frameon=False)
+    fig.tight_layout(w_pad=1.2)
+    save(fig, OUTFIG, "fig_triangle")
 
 
-# ── E6 / E7: scale and skew ──────────────────────────────────────────────────
-
-def dot_plot(ctx: Ctx, df: pd.DataFrame, xcol: str, xorder: list, xlabels: list[str], panels: list[tuple], name: str, caption: str) -> str:
-    fig, axes = plt.subplots(1, len(panels), figsize=(7.0, 2.1), squeeze=False)
-    for ax, (filt, col, k, title, logy) in zip(axes[0], panels):
-        sub = df[filt(df)]
-        for m in MODES:
-            g = agg(sub[sub["mode"] == m], [xcol], col).set_index(xcol).reindex(xorder)
-            if g["mean"].notna().any():
-                mode_line(ax, range(len(xorder)), g["mean"] * k, m, err=g["ci"] * k, label=False)
-        ax.set_xticks(range(len(xorder)), xlabels)
-        ax.set_title(title)
-        if logy:
-            log_axis(ax, "y")
-    fig.tight_layout()
-    fig_legend(fig)
-    return ctx.figure(save(fig, ctx.fig, name), caption)
+def sci(p: float) -> str:
+    if not np.isfinite(p):
+        return "--"
+    if p >= 0.001:
+        return f"{p:.3f}"
+    m, e = f"{p:.1e}".split("e")
+    return f"{m} \\times 10^{{{int(e)}}}"
 
 
-def e6(ctx: Ctx, df: pd.DataFrame) -> str:
-    df = ok_runs(ctx, df, "E6")
-    panels = []
-    for d in sorted(df["delay_ms"].unique()):
-        panels.append((lambda x, d=d: x["delay_ms"] == d, "throughput", 1, f"throughput, d = {d:g} ms", True))
-        panels.append((lambda x, d=d: x["delay_ms"] == d, "update_p50_us", 1e-3, f"write p50 (ms), d = {d:g} ms", True))
-    fig = dot_plot(ctx, df, "nodes", [3, 5], ["3 replicas", "5 replicas"], panels, "fig13_cluster_size",
-                   "Fig. 13: effect of cluster size.")
-    rows = []
-    for (d, n, m), g in df.groupby(["delay_ms", "nodes", "mode"]):
-        rows.append({"d (ms)": f"{d:g}", "replicas": n, "mode": m, "throughput": fmt_ci(*mean_ci(g["throughput"])[:2], 0),
-                     "write p50 (ms)": fmt_ci(*mean_ci(g["update_p50_us"] / 1000)[:2], 2),
-                     "msgs/op": fmt_ci(*mean_ci(g["peer_msgs_per_op"])[:2], 2)})
-    return "## E6 — Cluster size (H5)\n\n" + fig + "\n" + write_table(pd.DataFrame(rows), ctx.tab, "tab10_cluster_size", "3 vs 5 replicas.")
+# ── switching frequency ──────────────────────────────────────────────────────
+
+def switching(dfs: dict[str, pd.DataFrame], lines: list[str]) -> None:
+    e3 = dfs.get("e3_switching")
+    if e3 is None:
+        return
+    topos = [t for t in ["uniform", "geo3"] if t in set(e3["topology"])]
+    ns = sorted(n for n in e3["switch_every"].unique() if n > 0)
+    rows, wait_err, bound_ratio, rare_ratio = [], [], [], []
+    ci_rows = []  # table switching_ci: confidence intervals of the throughput ratios
+    fig, axes = plt.subplots(1, 4, figsize=(7.4, 2.1))
+    for ti, topo in enumerate(topos):
+        t = e3[e3["topology"] == topo]
+        dbar = float(np.mean(PAIR_DELAYS[topo]))
+        c0 = t[(t["mode"] == "causal") & (t["switch_every"] == 0)]
+        e0 = t[(t["mode"] == "eventual") & (t["switch_every"] == 0)]
+        L0 = c0["lat_mean_us"].mean() / 1e3  # ms, sticky causal
+        threads = c0["threads"].mean()
+        base_c, base_e = c0["throughput"].mean(), e0["throughput"].mean()
+        tag = "Uni" if topo == "uniform" else "Geo"
+        num(f"sw{tag}Dbar", dbar, "{:.1f}")
+        num(f"sw{tag}Lzero", L0, "{:.2f}")
+        series = []
+        for n in ns + [0]:
+            c = t[(t["mode"] == "causal") & (t["switch_every"] == n)]
+            e = t[(t["mode"] == "eventual") & (t["switch_every"] == n)]
+            if c.empty or e.empty:
+                continue
+            ct, eh = mean_ci(c["throughput"])[:2], mean_ci(e["throughput"])[:2]
+            slow_ci = ratio_ci(e["throughput"], c["throughput"])  # eventual / causal at this n
+            rel_ci = ratio_ci(c["throughput"], c0["throughput"]) if n > 0 else (1.0, float("nan"), float("nan"))
+            sw = c["switches"].replace(0, np.nan)
+            wait = (c["session_wait_total_ms"].fillna(0) / sw).mean()
+            pwait = (c["predicted_session_wait_total_ms"].fillna(0) / sw).mean()
+            bound = threads / ((L0 + dbar / n) / 1e3) if n > 0 else base_c
+            sv = ((e["ryw_violations"].fillna(0) + e["mr_violations"].fillna(0)) / e["verified_ops"]).mean() * 1e3
+            ci_rows.append([topo, "never" if n == 0 else f"{n:,}", "--" if n == 0 else ratio_text(rel_ci),
+                            "--" if n == 0 else f"{100 * (1 - rel_ci[0]):.1f} [{100 * (1 - rel_ci[2]):.1f}, "
+                                                f"{100 * (1 - rel_ci[1]):.1f}]",
+                            ratio_text(slow_ci)])
+            series.append(dict(n=n, c=ct[0], c_ci=ct[1], e=eh[0], bound=bound, wait=wait, pwait=pwait, sv=sv,
+                               slow_lo=slow_ci[1], slow_hi=slow_ci[2], rel_lo=rel_ci[1], rel_hi=rel_ci[2],
+                               slow=eh[0] / ct[0], rel=ct[0] / base_c,
+                               cviol=c["causal_violations"].fillna(0).sum() + c["ryw_violations"].fillna(0).sum()
+                               + c["mr_violations"].fillna(0).sum()))
+            if n > 0:
+                bound_ratio.append(ct[0] / bound)
+                rare_ratio.append(ct[0] / bound) if n >= 256 else None
+                tot, ptot = c["session_wait_total_ms"].sum(), c["predicted_session_wait_total_ms"].sum()
+                if tot > 0 and np.isfinite(ptot):
+                    wait_err.append(abs(ptot / tot - 1))
+            rows.append([topo, "never" if n == 0 else f"{n:,}", ci_text(*eh), ci_text(*ct),
+                         f"{eh[0] / ct[0]:.2f}", "--" if n == 0 else f"{bound:,.0f}",
+                         "--" if not np.isfinite(wait) else f"{wait:.1f}",
+                         "--" if not np.isfinite(pwait) or n == 0 else f"{pwait:.1f}",
+                         f"{sv:.2f}", f"{int(series[-1]['cviol'])}"])
+        s = pd.DataFrame(series).set_index("n")
+        for n in ns:
+            if n in s.index:
+                w = word(n)
+                num(f"sw{tag}Slow{w}", s.loc[n, "slow"], "{:.1f}")
+                num(f"sw{tag}Rel{w}", 100 * (1 - s.loc[n, "rel"]), "{:.0f}")
+                num(f"sw{tag}Wait{w}", s.loc[n, "wait"], "{:.1f}")
+                num(f"sw{tag}Sv{w}", s.loc[n, "sv"], "{:.2f}")
+                # 95% CIs (ratio of geometric means, Welch t on log throughput): slowdown eventual/causal,
+                # and causal's throughput below its sticky-client throughput (%)
+                num(f"sw{tag}Slow{w}Lo", s.loc[n, "slow_lo"], "{:.2f}")
+                num(f"sw{tag}Slow{w}Hi", s.loc[n, "slow_hi"], "{:.2f}")
+                num(f"sw{tag}Rel{w}Lo", 100 * (1 - s.loc[n, "rel_hi"]), "{:.1f}")
+                num(f"sw{tag}Rel{w}Hi", 100 * (1 - s.loc[n, "rel_lo"]), "{:.1f}")
+        big = s[(s.index >= 4)]
+        num(f"sw{tag}WaitBig", big["wait"].mean(), "{:.1f}")
+        num(f"sw{tag}WaitBigFrac", 100 * big["wait"].mean() / dbar, "{:.0f}")
+        num(f"sw{tag}EvDrop", 100 * (1 - s["e"].min() / base_e), "{:.0f}")
+        within10 = [n for n in ns if n in s.index and s.loc[n, "rel"] >= 0.9]
+        nten = min(within10) if within10 else float("nan")
+        num(f"sw{tag}Nten", nten, "{:,.0f}")
+        num(f"sw{tag}NtenMs", nten * L0 if np.isfinite(nten) else float("nan"), "{:,.0f}")
+        # ... and the smallest n from which the whole 95% CI of causal(n)/causal(sticky) is >= 0.9
+        within10ci = [n for n in ns if n in s.index and np.isfinite(s.loc[n, "rel_lo"]) and s.loc[n, "rel_lo"] >= 0.9]
+        num(f"sw{tag}NtenCI", min(within10ci) if within10ci else float("nan"), "{:,.0f}")
+        num(f"sw{tag}NtenBound", 9 * dbar / L0, "{:,.0f}")  # bound: L0 + dbar/n <= L0/0.9
+        num(f"sw{tag}StickyCost", 100 * (1 - base_c / base_e), "{:.1f}")
+        if 1 in s.index:
+            num(f"sw{tag}WaitFrac", 100 * s.loc[1, "wait"] / dbar, "{:.0f}")
+
+        x = [SWITCH_NEVER if n == 0 else n for n in s.index]
+        ax = axes[ti]
+        ax.plot(x, s["e"] / 1e3, color=COLOR["eventual"], marker=MARKER["eventual"], markersize=4,
+                markeredgecolor="white", markeredgewidth=0.6)
+        ax.errorbar(x, s["c"] / 1e3, yerr=s["c_ci"].fillna(0) / 1e3, color=COLOR["causal"], marker=MARKER["causal"],
+                    linestyle=DASH["causal"], markersize=4, capsize=2, markeredgecolor="white", markeredgewidth=0.6)
+        nn = np.logspace(0, math.log10(max(ns)), 100)
+        ax.plot(nn, threads / ((L0 + dbar / nn) / 1e3) / 1e3, color=INK2, linestyle=":", linewidth=1)
+        ax.set_xscale("log")
+        ax.set_xticks([1, 16, 256, SWITCH_NEVER], ["1", "16", "256", "never"])
+        ax.set_ylim(bottom=0)
+        ax.set_title(TOPO_LABEL[topo], fontsize=7)
+        ax.set_xlabel("ops between switches $n$")
+        if ti == 0:
+            ax.set_ylabel("throughput (k ops/s)")
+        mk = "o" if topo == "uniform" else "D"
+        sw_ = s[s.index > 0]
+        ax = axes[2]
+        ax.plot(sw_.index, sw_["wait"], color=COLOR["causal"], marker=mk, linestyle="none", markersize=4,
+                markeredgecolor="white", markeredgewidth=0.6, label=f"{topo}")
+        ax.plot(sw_.index, sw_["pwait"], color=INK2, linestyle="--", linewidth=0.9)
+        ax.axhline(dbar, color=MUTED, linestyle=":", linewidth=1)
+        ax = axes[3]
+        ax.plot(sw_.index, sw_["sv"], color=COLOR["eventual"], marker=mk, markersize=4,
+                markeredgecolor="white", markeredgewidth=0.6, label=topo)
+    for ax in axes[2:]:
+        ax.set_xscale("log")
+        ax.set_xticks([1, 16, 256, 1024], ["1", "16", "256", "1024"])
+    axes[2].set_xlabel("ops between switches $n$"), axes[2].set_ylim(bottom=0)
+    axes[2].set_ylabel("causal: wait per switch (ms)\nmeasured, replay (dashed)"), axes[2].legend(fontsize=6)
+    axes[3].set_yscale("log"), axes[3].set_xlabel("ops between switches $n$")
+    axes[3].set_ylabel("eventual: session viol.\nper 1,000 ops"), axes[3].legend(fontsize=6)
+    from matplotlib.lines import Line2D
+    fig.legend(handles=mode_handles() + [Line2D([], [], color=INK2, linestyle=":",
+                                                label="bound $C/(L_0 + \\bar d/n)$")],
+               loc="lower center", bbox_to_anchor=(0.5, 1.0), ncol=3, frameon=False)
+    fig.tight_layout(w_pad=0.8)
+    save(fig, OUTFIG, "fig_switching")
+
+    num("swWaitErr", 100 * float(np.mean(wait_err)) if wait_err else float("nan"), "{:.1f}")
+    num("swWaitErrMax", 100 * float(np.max(wait_err)) if wait_err else float("nan"), "{:.1f}")
+    num("swBoundMin", float(np.min(bound_ratio)) if bound_ratio else float("nan"), "{:.2f}")
+    num("swBoundShortfall", 100 * max(0.0, 1 - float(np.min(bound_ratio))) if bound_ratio else float("nan"), "{:.1f}")
+    num("swBoundOK", int(sum(r >= 1 for r in bound_ratio)), "{:,}")
+    num("swBoundN", len(bound_ratio), "{:,}")
+    # how conservative the bound is: measured / bound, overall and for rare switching (n >= 256)
+    num("swBoundMaxPct", 100 * (float(np.max(bound_ratio)) - 1) if bound_ratio else float("nan"), "{:.0f}")
+    num("swBoundRarePct", 100 * (float(np.max(rare_ratio)) - 1) if rare_ratio else float("nan"), "{:.0f}")
+    table("switching",
+          "Cost of moving clients (E3, workload A): every client moves to another replica after every $n$ "
+          "operations. Throughput in ops/s (mean $\\pm$ 95\\% CI), slowdown (eventual/causal), the "
+          "lower bound $C/(L_0 + \\bar d/n)$, mean wait per switch in causal mode (measured and predicted by "
+          "replaying the history), session violations of eventual consistency per 1{,}000 operations, and "
+          "causal and session violations in causal mode",
+          "lrrrrrrrrr",
+          "& & & & & Bound & \\multicolumn{2}{c}{Wait per switch (ms)} & Ev. sess. & Causal \\\\\n"
+          "\\cmidrule(lr){7-8}\n"
+          "Topology & $n$ & Eventual & Causal & Slowdown & (ops/s) & measured & replay & viol./1k & viol. \\\\",
+          rows)
+    table("switching_ci",
+          "Confidence intervals for the cost of moving clients (E3): causal throughput with clients that "
+          "switch every $n$ operations relative to sticky clients, the same as a percentage below sticky, and "
+          "the slowdown eventual/causal. Ratios of geometric means over runs with 95\\% CIs from Welch's $t$ "
+          "on log throughput",
+          "lrrrr",
+          "Topology & $n$ & Causal($n$) / causal(sticky) & Below sticky (\\%) & Slowdown (ev./causal) \\\\",
+          ci_rows)
+    lines += ["## Switching frequency (E3)", ""]
+    for topo in topos:
+        tag = "Uni" if topo == "uniform" else "Geo"
+        lines.append(f"- {topo}: switching every op makes causal {NUM.get(f'sw{tag}SlowOne', '--')}× slower than "
+                     f"eventual (wait per switch {NUM.get(f'sw{tag}WaitOne', '--')} ms, {NUM.get(f'sw{tag}WaitFrac', '--')}% "
+                     f"of the mean link delay {NUM[f'sw{tag}Dbar']} ms); every 16 ops {NUM.get(f'sw{tag}SlowSixteen', '--')}×; "
+                     f"every 256 ops {NUM.get(f'sw{tag}SlowTwoFiftySix', '--')}×. Causal stays within 10% of its sticky "
+                     f"throughput from n = {NUM[f'sw{tag}Nten']} (≈ one switch per {NUM[f'sw{tag}NtenMs']} ms; "
+                     f"the bound guarantees it from n ≈ {NUM[f'sw{tag}NtenBound']}; with the whole 95% CI within 10% "
+                     f"from n = {NUM[f'sw{tag}NtenCI']}). Slowdown every 16 ops 95% CI "
+                     f"[{NUM.get(f'sw{tag}SlowSixteenLo', '--')}, {NUM.get(f'sw{tag}SlowSixteenHi', '--')}]; "
+                     "all CIs: `tables/switching_ci.md`.")
+    lines += [f"- Bound C/(L0 + d̄/n): measured throughput ≥ bound in {NUM['swBoundOK']} of {NUM['swBoundN']} "
+              f"switching configurations, never more than {NUM['swBoundShortfall']}% below it "
+              f"(smallest measured/bound ratio {NUM['swBoundMin']}); measured exceeds it by up to "
+              f"{NUM['swBoundMaxPct']}% (frequent switching) and by at most {NUM['swBoundRarePct']}% for n ≥ 256.",
+              f"- Replaying the history predicts the total session wait within {NUM['swWaitErr']}% on average "
+              f"(max {NUM['swWaitErrMax']}%).", ""]
 
 
-def e7(ctx: Ctx, df: pd.DataFrame) -> str:
-    df = ok_runs(ctx, df, "E7")
-    df["skew"] = np.where(df["distribution"] == "uniform", "uniform", "zipf " + df["theta"].astype(str))
-    order = [s for s in ["uniform", "zipf 0.5", "zipf 0.99"] if s in set(df["skew"])]
-    panels = [(lambda x: x.index == x.index, "throughput", 1, "throughput (ops/s)", True),
-              (lambda x: x.index == x.index, "update_p99_us", 1e-3, "write p99 (ms)", True),
-              (lambda x: x.index == x.index, "stale_rate", 100, "stale reads (%)", False)]
-    fig = dot_plot(ctx, df, "skew", order, order, panels, "fig14_skew", "Fig. 14: sensitivity to key skew (Workload A, d = 10 ms).")
-    rows = []
-    for (s, m), g in df.groupby(["skew", "mode"]):
-        rows.append({"keys": s, "mode": m, "throughput": fmt_ci(*mean_ci(g["throughput"])[:2], 0),
-                     "write-back rate (%)": fmt_ci(*mean_ci(100 * g["writeback_rate"])[:2], 2),
-                     "stale reads (%)": fmt_ci(*mean_ci(100 * g["stale_rate"])[:2], 2),
-                     "causal viol.": int(g["causal_violations"].sum())})
-    return "## E7 — Key skew\n\n" + fig + "\n" + write_table(pd.DataFrame(rows), ctx.tab, "tab11_skew", "Key-skew sensitivity.")
+# ── testbed ──────────────────────────────────────────────────────────────────
+
+def governors(out: Path, dfs: dict[str, pd.DataFrame]) -> list[str]:
+    import json
+    mans = [json.loads((out / e / "manifest.json").read_text()) for e in dfs if (out / e / "manifest.json").exists()]
+    return sorted({x.get("cpu_governor", "?") for x in mans})
 
 
-# ── report ───────────────────────────────────────────────────────────────────
+def run_settings(dfs: dict[str, pd.DataFrame]) -> dict:
+    """CPU settings recorded per run (runner ≥ 2026-11-28): governors of all CPUs, clock limit, temperature."""
+    d = pd.concat(dfs.values(), ignore_index=True)
+    gov = d["governors"].dropna().astype(str) if "governors" in d else pd.Series(dtype=str)
+    lim = pd.to_numeric(d["max_mhz"], errors="coerce").dropna() if "max_mhz" in d else pd.Series(dtype=float)
+    tmp = pd.to_numeric(d["cpu_temp_max_c"], errors="coerce").dropna() if "cpu_temp_max_c" in d else pd.Series(dtype=float)
+    return {"recorded": len(gov), "bad_gov": int((gov != "performance").sum()),
+            "limits": sorted({round(x) for x in lim}), "temp_max": tmp.max() if len(tmp) else float("nan")}
 
-EXPERIMENTS = ["e1_throughput_latency", "e2_delay_sweep", "e3_causal_cost", "e4_anomalies",
-               "e5_partition", "e6_cluster_size", "e7_skew", "e8_triangle_sweep"]
+
+def testbed(out: Path, dfs: dict[str, pd.DataFrame], lines: list[str]) -> None:
+    import json
+    mans = [json.loads((out / e / "manifest.json").read_text()) for e in dfs if (out / e / "manifest.json").exists()]
+    if not mans:
+        return
+    m = mans[0]
+    starts = sorted(x["started"][:16].replace("T", " ") for x in mans)
+    govs = sorted({x.get("cpu_governor", "?") for x in mans})
+    mem = float(str(m.get("mem_total", "0")).split()[0]) / 1024 / 1024
+    go = str(m.get("go_version", "")).removeprefix("go").split("-")[0]
+    num("governor", "/".join(govs))
+    boosts = sorted({x.get("cpu_boost", "?") for x in mans})
+    num("boost", "disabled" if boosts == ["0"] else "enabled" if boosts == ["1"] else "mixed")
+    num("goVersion", go)
+    num("campaignStart", starts[0][:10])
+    st = run_settings(dfs)
+    num("clockLimit", f"{st['limits'][0]:,}" if len(st["limits"]) == 1 else "--")
+    num("tempMax", st["temp_max"], "{:.0f}")
+    clock = f", clock limited to {NUM['clockLimit']} MHz" if len(st["limits"]) == 1 else ""
+    tex = lambda v: str(v).replace("_", "\\_")
+    rows = [["Processor", f"{tex(m.get('cpu', ''))} ({m.get('num_cpu', '')} hardware threads)"],
+            ["Memory", f"{mem:.1f} GB"], ["Operating system", tex(m.get("kernel", ""))], ["Go toolchain", f"Go {go}"],
+            ["CPU frequency governor", f"{'/'.join(govs)} (boost {'enabled' if m.get('cpu_boost') == '1' else 'disabled'}{clock})"],
+            ["Replica placement", "one OS process per replica, pinned to its own physical core (2 hardware threads, "
+                                  "\\texttt{GOMAXPROCS=2})"],
+            ["Load generator", "pinned to the remaining cores; core 0 left to the operating system"],
+            ["Network", "user-space link emulation on every replica-to-replica connection"],
+            ["Campaign", f"{len(pd.concat(dfs.values()))} runs, started {starts[0]}"]]
+    table("env", "Experimental testbed", "@{}>{\\raggedright\\arraybackslash}p{4.0cm}>{\\raggedright\\arraybackslash}p{9.9cm}@{}",
+          "Item & Value \\\\", rows)
+    lines += ["## Testbed", "", *[f"- {a}: {b}" for a, b in rows], ""]
+    if govs != ["performance"]:
+        lines += [f"> **Note:** CPU governor was `{'/'.join(govs)}`, not `performance`; timing is noisier.", ""]
+    if boosts != ["0"]:
+        lines += ["> **Note:** CPU boost was not disabled; speed drifts with temperature.", ""]
+    if st["bad_gov"]:
+        lines += [f"> **Warning:** in {st['bad_gov']} of {st['recorded']} runs some CPU was not on `performance` "
+                  "(a daemon changed it during the campaign).", ""]
+    if len(st["limits"]) > 1:
+        lines += [f"> **Warning:** the clock limit changed during the campaign ({', '.join(map(str, st['limits']))} MHz).", ""]
 
 
-def environment(root: Path) -> str:
-    """Testbed table from the campaign's own manifests (never the smoke test's)."""
-    ms = [json.loads((root / e / "manifest.json").read_text()) for e in EXPERIMENTS if (root / e / "manifest.json").exists()]
-    if not ms:
-        return ""
-    e = ms[0]
-    gov = sorted({m.get("cpu_governor") or "–" for m in ms})
-    rows = [("CPU", f"{e.get('cpu')} ({e.get('num_cpu')} logical CPUs)"), ("Memory", e.get("mem_total", "")),
-            ("Kernel", e.get("kernel", "")), ("Go", e.get("go_version", "")),
-            ("CPU governor / boost", f"{', '.join(gov)} / {e.get('cpu_boost') or '–'}" + (" ⚠ differs between experiments" if len(gov) > 1 else "")),
-            ("Git commit", f"{(e.get('git_commit') or '')[:12]}{' (dirty)' if e.get('git_dirty') else ''}"),
-            ("Experiments", f"{len(ms)} ({', '.join(m['spec'] for m in ms)})")]
-    return "## Testbed\n\n" + facts_table(rows)
+# ── stability ────────────────────────────────────────────────────────────────
+
+STABLE_TOL = 0.10  # flag runs whose throughput is this far from their configuration's median
+CONFIG_COLS = ["mode", "topology", "workload", "switch_every"]
+
+
+def run_starts(out: Path, df: pd.DataFrame, exp: str) -> pd.Series:
+    """Start time of each run: the runs.csv column, or summary.json for older runners."""
+    import json
+    if "started" in df and df["started"].notna().all():
+        return pd.to_datetime(df["started"], utc=True, format="ISO8601")
+    def one(rid):
+        p = out / exp / "runs" / rid / "summary.json"
+        return json.loads(p.read_text())["started"] if p.exists() else None
+    return pd.to_datetime(df["id"].map(one), utc=True, format="ISO8601")
+
+
+def stability(out: Path, dfs: dict[str, pd.DataFrame], lines: list[str]) -> None:
+    """Quality check of timing: repeat runs of one configuration should agree. Nothing is excluded;
+    the count and the flagged runs are reported so that interference cannot go unnoticed."""
+    parts = []
+    for exp, df in dfs.items():
+        d = df[df["error"].isna() | (df["error"] == "")].copy()
+        d["exp"] = exp
+        d["start"] = run_starts(out, d, exp)
+        d["dev"] = d["throughput"] / d.groupby(CONFIG_COLS)["throughput"].transform("median") - 1
+        parts.append(d)
+    d = pd.concat(parts, ignore_index=True)
+    bad = d[d["dev"].abs() > STABLE_TOL].sort_values("start")
+    num("unstableRuns", len(bad), "{:,d}")
+    num("unstableTol", 100 * STABLE_TOL, "{:.0f}")
+    num("medianDev", 100 * d["dev"].abs().median(), "{:.1f}")
+    g = d.groupby(["exp", *CONFIG_COLS])["throughput"]
+    spread = g.max() / g.min() - 1
+    num("unstableConfigs", int((spread > STABLE_TOL).sum()), "{:,d}")
+    num("configsTotal", len(spread), "{:,d}")
+    lines += ["## Timing stability", "",
+              f"- Repeat runs of a configuration differ from its median throughput by {NUM['medianDev']}% "
+              f"(median); **{len(bad)} of {len(d)} runs** differ by more than {NUM['unstableTol']}%, and in "
+              f"**{NUM['unstableConfigs']} of {len(spread)} configurations** the fastest run is more than "
+              f"{NUM['unstableTol']}% faster than the slowest."]
+    for exp, short in [("e1_topology", "One"), ("e2_triangle", "Two"), ("e3_switching", "Three")]:
+        x = d.loc[d["exp"] == exp, "dev"]
+        num(f"relSd{short}", 100 * x.std() if len(x) > 1 else float("nan"), "{:.1f}")
+    lines.append(f"- Relative standard deviation of repeat runs: E1 {NUM['relSdOne']}%, E2 {NUM['relSdTwo']}%, "
+                 f"E3 {NUM['relSdThree']}%.")
+    # Older runners estimated other programs' CPU from tick-sampled busy time, which undercounts bursty
+    # work (it came out negative); only the idle-based estimate (cpu_accounting == "idle") is used.
+    ok = d["cpu_accounting"].eq("idle") if "cpu_accounting" in d else pd.Series(False, index=d.index)
+    oc = pd.to_numeric(d["other_cpu_cores"], errors="coerce").where(ok) if "other_cpu_cores" in d \
+        else pd.Series(dtype=float)
+    if oc.notna().any():
+        num("otherCoresMean", oc.mean(), "{:.2f}")
+        num("otherCoresMax", oc.max(), "{:.2f}")
+        busy = int((oc > 0.5).sum())
+        num("otherBusyRuns", busy, "{:,d}")
+        lines.append(f"- Other programs used {NUM['otherCoresMean']} cores on average during the measured windows "
+                     f"(max {NUM['otherCoresMax']}); {busy} runs above 0.5 cores.")
+    else:
+        for k in ["otherCoresMean", "otherCoresMax", "otherBusyRuns"]:
+            num(k, "--")
+        lines.append("- Other programs' CPU use was not recorded reliably by this runner version.")
+    mhz = pd.to_numeric(d.get("cpu_mhz_mean"), errors="coerce") if "cpu_mhz_mean" in d else pd.Series(dtype=float)
+    if mhz.notna().any():
+        num("mhzMin", mhz.min(), "{:,.0f}")
+        num("mhzMax", mhz.max(), "{:,.0f}")
+        rel_mhz = mhz / mhz.groupby([d["exp"], *[d[c] for c in CONFIG_COLS]]).transform("median")
+        both = pd.concat([d["dev"], rel_mhz], axis=1).dropna()
+        r = both.iloc[:, 0].corr(both.iloc[:, 1]) if len(both) > 2 else float("nan")
+        num("mhzCorr", r, "{:.2f}")
+        lines.append(f"- Mean frequency of the replicas' cores per run: {NUM['mhzMin']}–{NUM['mhzMax']} MHz; "
+                     f"a run's deviation from its configuration's median throughput and from its median "
+                     f"frequency correlate with r = {NUM['mhzCorr']}.")
+        dip = d[mhz < 0.97 * mhz.median()].sort_values("start")
+        num("freqDipRuns", len(dip), "{:,d}")
+        if len(dip):
+            local = datetime.now().astimezone().tzinfo
+            when = lambda x: x.tz_convert(local).strftime("%m-%d %H:%M") if pd.notna(x) else "?"
+            lines += ["", f"> **Warning:** {len(dip)} runs ran more than 3% below the median core frequency "
+                          f"({mhz.median():,.0f} MHz), between {when(dip['start'].iloc[0])} and "
+                          f"{when(dip['start'].iloc[-1])}: the processor throttled. Their throughput is lower "
+                          "for reasons unrelated to the protocols.", ""]
+    else:
+        for k in ["mhzMin", "mhzMax", "mhzCorr", "freqDipRuns"]:
+            num(k, "--")
+    if len(bad):
+        if len(bad) > 0.05 * len(d):
+            head = (f"> **Warning:** {len(bad)} runs are more than {NUM['unstableTol']}% from the median of "
+                    "their configuration. Throughput results are affected; check the times below for "
+                    "interference (other programs, media playback, thermal drift) before citing them.")
+        else:
+            head = f"> **Note:** {len(bad)} runs are more than {NUM['unstableTol']}% from the median of their configuration."
+        lines += ["", head, "",
+                  "| started | experiment | configuration | throughput vs median | other cores |", "|---|---|---|---|---|"]
+        local = datetime.now().astimezone().tzinfo
+        for r in bad.head(60).itertuples():
+            cfg = f"{r.mode}, {r.topology}" + (f", {WORKLOAD_SHORT.get(r.workload, r.workload)}" if r.exp == "e1_topology" else "") \
+                  + (f", n={r.switch_every}" if r.exp == "e3_switching" else "")
+            other = getattr(r, "other_cpu_cores", float("nan"))
+            other = f"{float(other):.2f}" if pd.notna(other) and str(other) != "" else "--"
+            t = r.start.tz_convert(local).strftime("%m-%d %H:%M") if pd.notna(r.start) else "?"
+            lines.append(f"| {t} | {r.exp} | {cfg} | {100 * r.dev:+.0f}% | {other} |")
+        if len(bad) > 60:
+            lines.append(f"| … | {len(bad) - 60} more | | | |")
+    lines.append("")
+
+
+# ── driver ───────────────────────────────────────────────────────────────────
+
+def write_numbers(out: Path, pilot: bool) -> None:
+    lines = ["% generated by analysis/report.py — do not edit by hand",
+             f"% campaign: {out.name}" + ("  (NOT CITABLE: pilot or noisy)" if pilot else "")]
+    lines.append(f"\\newcommand{{\\Dpilot}}{{{'1' if pilot else '0'}}}")
+    for k, v in sorted(NUM.items()):
+        assert k.isalpha(), f"macro name {k!r} must be letters only"
+        lines.append(f"\\newcommand{{\\D{k}}}{{{v}}}")
+    (out / "numbers.tex").write_text("\n".join(lines) + "\n")
+
+
+def publish(out: Path) -> None:
+    rep, paper = ROOT / "latex-project-report", ROOT / "paper" / "generated"
+    for dst in [rep / "Graphics" / "results", paper]:
+        dst.mkdir(parents=True, exist_ok=True)
+        for p in (out / "figures").glob("*.pdf"):
+            shutil.copy2(p, dst / p.name)
+    for dst in [rep / "tables", paper]:
+        dst.mkdir(parents=True, exist_ok=True)
+        for p in (out / "tables").glob("*.tex"):
+            shutil.copy2(p, dst / p.name)
+    shutil.copy2(out / "numbers.tex", rep / "numbers.tex")
+    shutil.copy2(out / "numbers.tex", paper / "numbers.tex")
+    print(f"published to {rep} and {paper}")
+
+
+OUTFIG = Path()
 
 
 def main() -> None:
-    root = Path(sys.argv[1] if len(sys.argv) > 1 else "results")
+    global OUTFIG
+    args = [a for a in sys.argv[1:] if not a.startswith("--")]
+    if len(args) != 1:
+        sys.exit(__doc__)
+    out = Path(args[0])
+    dfs = {e: d for e in EXPS if (d := load_runs(out / e)) is not None}
+    if not dfs:
+        sys.exit(f"no runs.csv under {out}/{{{','.join(EXPS)}}}")
+    for d in dfs.values():
+        d["switch_every"] = d["switch_every"].fillna(0).astype(int)
+        for col in ["predicted_possible", "predicted_held", "predicted_overtaking", "tiv_pairs",
+                    "session_wait_total_ms", "switches", "buffered_fraction",
+                    "predicted_session_wait_total_ms", "predicted_session_waits"]:
+            if col not in d:
+                d[col] = np.nan  # older runner versions
+    OUTFIG = out / "figures"
     style()
-    ctx = Ctx(root)
-    parts = [f"# TriConsist — experiment report\n\nGenerated {datetime.now():%Y-%m-%d %H:%M} from `{root}`. "
-             "Numbers are mean ± 95% CI over repetitions (no CI when a configuration ran once).\n", environment(root)]
-    plan = [("e1_throughput_latency", lambda df, d: e1(ctx, df)),
-            ("e2_delay_sweep", lambda df, d: e2(ctx, df) + "\n" + cost(ctx, df)),
-            ("e3_causal_cost", lambda df, d: e3(ctx, df, d)),
-            ("e4_anomalies", lambda df, d: e4(ctx, df, d)),
-            ("e5_partition", lambda df, d: e5(ctx, df, d)),
-            ("e6_cluster_size", lambda df, d: e6(ctx, df)),
-            ("e7_skew", lambda df, d: e7(ctx, df)),
-            ("e8_triangle_sweep", lambda df, d: e8(ctx, df))]
-    for name, fn in plan:
-        d = root / name
-        df = load_runs(d)
-        if df is None:
-            continue
-        try:
-            parts.append(fn(df, d))
-            print(f"{name}: {len(df)} runs")
-        except Exception as exc:  # keep going: a partial report beats none
-            ctx.warnings.append(f"{name}: analysis failed: {exc!r}")
-            print(f"{name}: FAILED {exc!r}", file=sys.stderr)
-    if ctx.warnings:
-        parts.append("## Warnings\n\n" + "".join(f"- {w}\n" for w in ctx.warnings))
-    (root / "REPORT.md").write_text("\n".join(p for p in parts if p))
-    print(f"wrote {root / 'REPORT.md'}")
+    reps = max(int(d["rep"].max()) + 1 for d in dfs.values())
+    govs = governors(out, dfs)
+    st = run_settings(dfs)
+    reasons = (["fewer than 5 repetitions"] if reps < 5 else []) + \
+              ([f"CPU governor `{'/'.join(govs)}`, not `performance`"] if govs != ["performance"] else []) + \
+              ([f"some CPU not on `performance` in {st['bad_gov']} runs"] if st["bad_gov"] else []) + \
+              (["the clock limit changed during the campaign"] if len(st["limits"]) > 1 else [])
+    pilot = bool(reasons)
+    lines = [f"# Campaign report — {out.name}", "",
+             f"Generated by `analysis/report.py` from "
+             f"{', '.join(f'`{e}`' for e in dfs)}; {reps} repetition(s) per configuration.", ""]
+    if pilot:
+        lines += [f"> **NOT CITABLE** — {'; '.join(reasons)}. The documents show a red banner while they "
+                  "contain these numbers.", ""]
+    testbed(out, dfs, lines)
+    stability(out, dfs, lines)
+    verification(dfs, lines)
+    overhead(dfs, lines)
+    topology_table(dfs)
+    triangle(dfs, lines)
+    prediction_accuracy(dfs, lines)
+    replay_detail(dfs, lines)
+    switching(dfs, lines)
+
+    (out / "tables").mkdir(parents=True, exist_ok=True)
+    for name, text in TABLES.items():
+        path = out / "tables" / (name if name.endswith(".md") else name + ".tex")
+        path.write_text(text)
+    write_numbers(out, pilot)
+    lines += ["## Files", "", "- Figures: `figures/fig_triangle`, `fig_switching`, `fig_prediction` (PDF + PNG)",
+              "- Tables: `tables/*.tex` (report), `tables/*_wide.tex` (paper), `tables/*.md`",
+              "- Every number quoted above: `numbers.tex` (LaTeX macros `\\D...`)", ""]
+    (out / "REPORT.md").write_text("\n".join(lines))
+    print(f"wrote {out}/REPORT.md, {len(TABLES)} tables, {len(NUM)} numbers")
+    if "--publish" in sys.argv:
+        publish(out)
 
 
 if __name__ == "__main__":

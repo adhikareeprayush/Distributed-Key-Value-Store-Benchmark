@@ -99,7 +99,7 @@ func TestValueEncodingRoundTrip(t *testing.T) {
 }
 
 func TestDriverEndToEnd(t *testing.T) {
-	for _, mode := range []string{"eventual", "causal", "strong"} {
+	for _, mode := range []string{"eventual", "causal"} {
 		t.Run(mode, func(t *testing.T) {
 			c, err := cluster.Start(cluster.Options{N: 3, Mode: mode})
 			if err != nil {
@@ -114,7 +114,8 @@ func TestDriverEndToEnd(t *testing.T) {
 
 			w := Workload{Name: "t", RecordCount: 50, ReadProportion: 0.5, UpdateProportion: 0.3, RMWProportion: 0.2,
 				FieldLength: 32, RequestDistribution: "zipfian", ZipfianConstant: 0.99, KeyPrefix: "user"}
-			cfg := RunConfig{Threads: 4, Warmup: 100 * time.Millisecond, Duration: 400 * time.Millisecond, History: true, Seed: 1}
+			cfg := RunConfig{Threads: 4, Warmup: 100 * time.Millisecond, Duration: 400 * time.Millisecond, History: true, Seed: 1,
+				SwitchEvery: 5}
 			t0 := time.Now()
 			loadOps, err := Load(context.Background(), cl, w, cfg, t0)
 			if err != nil {
@@ -133,8 +134,25 @@ func TestDriverEndToEnd(t *testing.T) {
 			if res.Counts["read"] == 0 || res.Counts["update"] == 0 || res.Counts["rmw"] == 0 {
 				t.Fatalf("op mix not exercised: %v", res.Counts)
 			}
-			if res.Latency["all"].P50 <= 0 || len(res.Timeline) == 0 || len(res.History) == 0 {
-				t.Fatalf("missing latency/timeline/history")
+			if res.Latency["all"].P50 <= 0 || len(res.History) == 0 {
+				t.Fatalf("missing latency/history")
+			}
+			// Sessions move every 5 operations: about one switch per 5 ops, and
+			// each session's requests are served by more than one replica.
+			if res.Switches == 0 {
+				t.Fatal("no replica switches recorded")
+			}
+			served := map[int32]map[uint32]bool{}
+			for _, op := range res.History {
+				if served[op.Client] == nil {
+					served[op.Client] = map[uint32]bool{}
+				}
+				served[op.Client][op.Node] = true
+			}
+			for c, nodes := range served {
+				if len(nodes) < 2 {
+					t.Fatalf("session %d never left replica %v", c, nodes)
+				}
 			}
 			// Every read observes either a loaded value or a value some session wrote.
 			written := map[int64]bool{}

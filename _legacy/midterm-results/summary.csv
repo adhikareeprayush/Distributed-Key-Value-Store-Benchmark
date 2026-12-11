@@ -1,2 +1,0 @@
-mode,workload,seed,peer_delay_ms,operations,reads,writes,errors,duration_ms,throughput_ops,latency_p50_ns,latency_p95_ns,latency_p99_ns,latency_avg_ns
-eventual,workload_a,42,0,10000,5013,4987,0,1747.777,5721.55,164488,218828,347486,170395

@@ -1,8 +1,8 @@
 // Command runner executes an experiment campaign described by a spec file.
 //
 //	go build -o bin/node ./cmd/node && go build -o bin/runner ./cmd/runner
-//	bin/runner -spec experiments/e2_delay_sweep.yaml            # full campaign
-//	bin/runner -spec experiments/e2_delay_sweep.yaml -reps 1 -duration 5s -warmup 1s -out results/pilot/e2
+//	bin/runner -spec experiments/e2_triangle.yaml              # full campaign
+//	bin/runner -spec experiments/e2_triangle.yaml -reps 1 -duration 5s -warmup 1s -out results/pilot/e2
 //
 // Results go to results/<name>/ (resumable: finished runs are skipped).
 // When replicas are pinned to cores, the runner re-executes itself pinned to
@@ -36,7 +36,7 @@ func main() {
 	dry := flag.Bool("dry-run", false, "List runs without executing them")
 	csvOnly := flag.Bool("csv", false, "Only rebuild runs.csv in -out")
 	noPin := flag.Bool("no-client-pin", false, "Do not pin the load generator")
-	histLimit := flag.Int("history-limit", 0, "Max recorded operations per run (default 400000)")
+	histLimit := flag.Int("history-limit", 0, "Max recorded operations per run (0 = unlimited: check every operation)")
 	flag.Parse()
 
 	if *csvOnly {

@@ -1,0 +1,18 @@
+name: e1_topology
+description: >
+  Baseline cost of causal consistency with sticky clients, and whether
+  dependency waiting follows the size of the delays or the triangle inequality.
+  uniform (10 ms on every link) and geo3 (34/37/62 ms, modelled on three cloud
+  regions) satisfy the triangle inequality; asym6 (one link 60 ms, the others
+  10 ms) violates it. Workloads B, A and W span 5%, 50% and 90% writes.
+repetitions: 5
+defaults:
+  threads: 32
+  warmup: 3s
+  duration: 15s
+  delay: 10ms
+  switch_every: 0
+factors:
+  mode: [eventual, causal]
+  topology: [uniform, geo3, asym6]
+  workload: [bench/workloads/workload_b.yaml, bench/workloads/workload_a.yaml, bench/workloads/workload_write_heavy.yaml]

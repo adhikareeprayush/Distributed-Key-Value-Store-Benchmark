@@ -17,19 +17,19 @@ from scipy import stats  # noqa: E402
 # Fixed categorical order (validated: CVD ΔE ≥ 9.2, normal-vision ΔE ≥ 24 on white).
 # Colour follows the mode everywhere; markers and dashes are the secondary channel
 # so figures survive grayscale printing.
-MODES = ["eventual", "causal", "strong"]
-COLOR = {"eventual": "#2a78d6", "causal": "#eb6834", "strong": "#1baf7a"}
-MARKER = {"eventual": "o", "causal": "s", "strong": "^"}
-DASH = {"eventual": "-", "causal": "--", "strong": "-."}
+MODES = ["eventual", "causal"]
+COLOR = {"eventual": "#2a78d6", "causal": "#eb6834"}
+MARKER = {"eventual": "o", "causal": "s"}
+DASH = {"eventual": "-", "causal": "--"}
 INK, INK2, MUTED = "#0b0b0b", "#52514e", "#898781"
 GRID, AXIS = "#e1e0d9", "#c3c2b7"
 SEQ = ["#ffffff", "#cde2fb", "#9ec5f4", "#6da7ec", "#3987e5", "#256abf", "#184f95", "#0d366b"]
 
 WORKLOAD_LABEL = {
-    "workload_a": "A (50/50)", "workload_b": "B (95/5)", "workload_c": "C (read-only)",
-    "workload_f": "F (read-modify-write)", "workload_write_heavy": "W (10/90)",
-    "workload_uniform_a": "A, uniform keys",
+    "workload_b": "B (5% writes)", "workload_a": "A (50% writes)", "workload_write_heavy": "W (90% writes)",
 }
+WORKLOAD_SHORT = {"workload_b": "B", "workload_a": "A", "workload_write_heavy": "W"}
+WORKLOAD_ORDER = ["workload_b", "workload_a", "workload_write_heavy"]
 
 
 def style() -> None:
@@ -107,7 +107,8 @@ def save(fig, out: Path, name: str) -> list[str]:
     paths = []
     for ext in ("pdf", "png"):
         p = out / f"{name}.{ext}"
-        fig.savefig(p)
+        # no creation date: regenerating a frozen campaign must reproduce its checksums
+        fig.savefig(p, metadata={"CreationDate": None} if ext == "pdf" else None)
         paths.append(str(p))
     plt.close(fig)
     return paths

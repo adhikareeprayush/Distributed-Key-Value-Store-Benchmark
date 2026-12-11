@@ -44,7 +44,7 @@ func TestReplicationAndConvergenceAllModes(t *testing.T) {
 			c, cl := start(t, Options{N: 3, Mode: mode})
 			ctx := ctxT(t)
 			for i := 0; i < 3; i++ {
-				s := cl.NewSession(i, client.Sticky, int64(i))
+				s := cl.NewSession(i, int64(i))
 				for k := 0; k < 50; k++ {
 					if _, err := s.Put(ctx, fmt.Sprintf("k%d", k), []byte(fmt.Sprintf("n%d-%d", i, k))); err != nil {
 						t.Fatal(err)
@@ -58,7 +58,7 @@ func TestReplicationAndConvergenceAllModes(t *testing.T) {
 			for k := 0; k < 50; k++ {
 				var first string
 				for i := 0; i < 3; i++ {
-					r, err := cl.NewSession(i, client.Sticky, 9).Get(ctx, fmt.Sprintf("k%d", k))
+					r, err := cl.NewSession(i, 9).Get(ctx, fmt.Sprintf("k%d", k))
 					if err != nil || !r.Found {
 						t.Fatalf("get k%d on %d: found=%v err=%v", k, i, r.Found, err)
 					}
@@ -80,7 +80,7 @@ func TestDeleteAllModes(t *testing.T) {
 		t.Run(mode, func(t *testing.T) {
 			c, cl := start(t, Options{N: 3, Mode: mode})
 			ctx := ctxT(t)
-			s := cl.NewSession(0, client.Sticky, 1)
+			s := cl.NewSession(0, 1)
 			if _, err := s.Put(ctx, "del-k", []byte("v")); err != nil {
 				t.Fatal(err)
 			}
@@ -91,7 +91,7 @@ func TestDeleteAllModes(t *testing.T) {
 				t.Fatal("replicas did not converge after delete")
 			}
 			for i := 0; i < 3; i++ {
-				r, err := cl.NewSession(i, client.Sticky, 2).Get(ctx, "del-k")
+				r, err := cl.NewSession(i, 2).Get(ctx, "del-k")
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -103,16 +103,15 @@ func TestDeleteAllModes(t *testing.T) {
 	}
 }
 
-// A write that has completed must be visible to a read that starts afterwards
-// on any replica — true for strong (linearizable), false for eventual/causal
-// when links are slow.
+// Neither mode promises recency: with slow links a read on another replica
+// that starts after a write completed can still miss it.
 func TestReadAfterCompletedWriteOnOtherReplica(t *testing.T) {
 	for _, mode := range replication.Modes {
 		t.Run(mode, func(t *testing.T) {
 			_, cl := start(t, Options{N: 3, Mode: mode, Delay: uniform(20 * time.Millisecond)})
 			ctx := ctxT(t)
-			writer := cl.NewSession(0, client.Sticky, 1)
-			reader := cl.NewSession(2, client.Sticky, 2)
+			writer := cl.NewSession(0, 1)
+			reader := cl.NewSession(2, 2)
 			stale := 0
 			for i := 0; i < 5; i++ {
 				key := fmt.Sprintf("raw-%d", i)
@@ -127,15 +126,8 @@ func TestReadAfterCompletedWriteOnOtherReplica(t *testing.T) {
 					stale++
 				}
 			}
-			switch mode {
-			case "strong":
-				if stale != 0 {
-					t.Fatalf("strong mode returned %d stale reads", stale)
-				}
-			default:
-				if stale == 0 {
-					t.Fatalf("%s mode with 20ms links should expose stale reads", mode)
-				}
+			if stale == 0 {
+				t.Fatalf("%s mode with 20ms links should expose stale reads", mode)
 			}
 		})
 	}
@@ -159,9 +151,9 @@ func TestCausalAnomalyUnderAsymmetricLinks(t *testing.T) {
 			const trials = 5
 			for i := 0; i < trials; i++ {
 				x, y := fmt.Sprintf("x%d", i), fmt.Sprintf("y%d", i)
-				a := cl.NewSession(0, client.Sticky, 1)
-				b := cl.NewSession(1, client.Sticky, 2)
-				c := cl.NewSession(2, client.Sticky, 3)
+				a := cl.NewSession(0, 1)
+				b := cl.NewSession(1, 2)
+				c := cl.NewSession(2, 3)
 				if _, err := a.Put(ctx, x, []byte("x")); err != nil {
 					t.Fatal(err)
 				}
@@ -216,7 +208,7 @@ func TestReadYourWritesAcrossReplicas(t *testing.T) {
 			ctx := ctxT(t)
 			missed := 0
 			for i := 0; i < 5; i++ {
-				w := cl.NewSession(0, client.Sticky, int64(i))
+				w := cl.NewSession(0, int64(i))
 				key := fmt.Sprintf("ryw-%d", i)
 				if _, err := w.Put(ctx, key, []byte("mine")); err != nil {
 					t.Fatal(err)
@@ -240,40 +232,30 @@ func TestReadYourWritesAcrossReplicas(t *testing.T) {
 	}
 }
 
-// During a partition that isolates node 3, strong mode stays available on the
-// majority side but not on node 3; eventual mode accepts writes everywhere.
-// After the heal, every mode converges.
-func TestPartitionAvailabilityAndHeal(t *testing.T) {
-	for _, mode := range replication.Modes {
-		t.Run(mode, func(t *testing.T) {
-			c, cl := start(t, Options{N: 3, Mode: mode, Netem: true})
-			c.Partition(3)
-			maj := cl.NewSession(0, client.Sticky, 1)
-			min := cl.NewSession(2, client.Sticky, 2)
-
-			ctx, cancel := context.WithTimeout(context.Background(), 300*time.Millisecond)
-			_, errMaj := maj.Put(ctx, "p-maj", []byte("a"))
-			cancel()
-			ctx, cancel = context.WithTimeout(context.Background(), 300*time.Millisecond)
-			_, errMin := min.Put(ctx, "p-min", []byte("b"))
-			cancel()
-
-			if errMaj != nil {
-				t.Fatalf("majority side should stay available: %v", errMaj)
-			}
-			if mode == "strong" && errMin == nil {
-				t.Fatal("strong write on the isolated replica must not succeed")
-			}
-			if mode != "strong" && errMin != nil {
-				t.Fatalf("%s write on the isolated replica should succeed: %v", mode, errMin)
-			}
-
-			c.Heal()
-			if took, ok := c.WaitConverged("p-", 5*time.Second); !ok {
-				t.Fatal("did not converge after heal")
-			} else {
-				t.Logf("%s converged %v after heal", mode, took)
-			}
-		})
+// Move always routes a session to a different replica and keeps its causal
+// context, so a causal client that moves after every write still reads its
+// own writes.
+func TestMoveSwitchesReplicaAndKeepsContext(t *testing.T) {
+	_, cl := start(t, Options{N: 3, Mode: "causal", Delay: uniform(10 * time.Millisecond)})
+	ctx := ctxT(t)
+	s := cl.NewSession(0, 7)
+	for i := 0; i < 10; i++ {
+		before := s.Home()
+		key := fmt.Sprintf("mv-%d", i)
+		w, err := s.Put(ctx, key, []byte("v"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if w.ServedBy != uint32(before+1) {
+			t.Fatalf("write served by %d, want %d", w.ServedBy, before+1)
+		}
+		s.Move()
+		if s.Home() == before {
+			t.Fatalf("Move stayed on replica %d", before+1)
+		}
+		r, err := s.Get(ctx, key)
+		if err != nil || !r.Found {
+			t.Fatalf("own write %s not visible after a move (err=%v)", key, err)
+		}
 	}
 }

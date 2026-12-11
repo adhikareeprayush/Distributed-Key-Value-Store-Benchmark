@@ -3,65 +3,100 @@
 
 \section{Conclusion}
 
-This project built \sys{}, a replicated key-value store in which eventual, causal and strong replication
-protocols share one storage layer, transport, client library, benchmark driver and emulated network, and
-in which every benchmark run is checked against all three consistency models. An audit at the start of
-the final phase showed that the mid-term prototype's ``strong'' and ``causal'' modes did not provide the
-guarantees their names claimed; after correcting them, 1{,}170 runs answered the research questions as
+This project built \sys{}, a replicated key-value store in which an eventual and a causal replication
+protocol share one storage layer, transport, client library, benchmark driver and emulated network, and used
+it to measure when causal consistency makes updates and clients wait, beyond the fixed cost of its
+metadata, and whether that waiting can be bounded and predicted. After an audit corrected the mid-term
+prototype, the complete histories of \DrunsTotal{} runs on three replicas answered the research questions as
 follows.
 
 \begin{description}[leftmargin=3.2em,style=nextline]
-\item[RQ1] Eventual and causal latency is independent of inter-replica delay, while linearizable reads and
-writes cost exactly one and two round trips (1.995 and 3.996~ms per millisecond of one-way delay). Strong
-consistency therefore delivered 4 times less throughput than eventual consistency on a local network and
-241 times less at 50~ms one-way delay.
-\item[RQ2] With clients that stay on one replica, causal consistency cost 3--7\% throughput, 11\% more CPU
-and 32\% more bytes per operation. Updates had to wait for their dependencies only when the network's delays
-violated the triangle inequality, with a sharp threshold exactly where the theory predicts. The dominant
-cost of causal consistency is clients moving between replicas, which reduced throughput 6--28 times.
-\item[RQ3] Every mode delivered exactly its guarantee: no causal or session violation in 680 causal and
-strong runs, every checked strong history linearizable, and hundreds of thousands of anomalies in
-eventual mode. Causal consistency still served stale reads, as its definition allows.
-\item[RQ4] During a partition, strong consistency stopped serving the isolated replica's clients while the
-majority continued, and eventual and causal consistency remained available on both sides and recovered
-within two seconds of the heal.
-\item[RQ5] A larger cluster doubled message costs in every mode and reduced strong consistency's
-throughput on a local network; key skew affected staleness and write-backs but not throughput.
+\item[RQ1] With clients that stay on one replica, causal consistency cost throughput on every topology of
+E1, growing with the share of writes from \DovhBmin--\DovhBmax\% for 5\% writes to \DovhWmin--\DovhWmax\%
+for 90\%, plus one dependency entry per replica on every update. A triangle-inequality violation did not
+raise this cost for the read-mostly and mixed workloads.
+\item[RQ2] Updates waited for their dependencies only when the delays violated the triangle inequality: in a
+sweep of one link's delay, at most \DtriMaxBelow\% of updates were held while the slow link was at most twice
+the others and at least \DtriMinAbove\% beyond, up to a ceiling set by the topology and the share of writes
+at each replica; a topology with 34--62~ms delays that satisfies the triangle inequality caused no waiting.
+Waiting delayed visibility (median \DtriVisSix~ms with the slowest link) but not throughput. Replaying each
+run's history with the configured delays reproduced the share of held updates to within \DpredTivMAE{}
+percentage points on the runs where waiting can occur, with no fitted parameter, and histories recorded in
+eventual mode predicted it to within \DevReplayCfgMAE{} points per configuration.
+\item[RQ3] Clients that switch replica on every operation made causal consistency \DswUniSlowOne{} to
+\DswGeoSlowOne{} times slower than eventual consistency, because every switch waits for close to one link
+delay. The cost falls with the switching interval; measured throughput was at or above the approximate bound
+$C/(L_0 + \bar d/n)$ in \DswBoundOK{} of \DswBoundN{} configurations, and the 95\% confidence interval of
+causal throughput was within 10\% of the sticky case from $n = \DswUniNtenCI$ operations between switches on
+both topologies. E3 ran during a period of reduced processor frequency, so this threshold and the bound at
+large $n$ are within its run-to-run variation.
+\item[RQ4] Causal mode showed no causal or session violation in any run; eventual consistency's causal
+anomalies appeared, with sticky clients, only on triangle-violating topologies, and its session violations
+only when clients moved.
 \end{description}
+
+The practical rule that follows has three parts: \emph{with sticky clients, causal consistency costs
+\DovhBmin--\DovhWmax\% of throughput for its metadata, depending on the share of writes, whatever the
+topology; updates additionally wait, which delays their visibility by at most the slowest direct link, only
+when some direct link is slower than a two-hop path, and only on the replica pairs that violate it; and a
+moving client waits about one mean link delay per switch, so switching costs less than 10\% once a client
+switches no more often than about once every nine mean link delays.} The rule assumes three replicas, FIFO
+links, direct sends, fixed delays and dependencies created only through the store.
 
 \section{Contributions}
 
 \begin{enumerate}[leftmargin=1.6em]
-\item An open-source testbed in which three distinct replication protocols share everything except the
-protocol, so that measured differences can be attributed to the protocol.
-\item Verified benchmarking: every performance number is paired with the guarantee observed in the same
-run, using linearizability, causal, session and staleness checks, with the weaker modes as negative
-controls.
-\item Quantified costs of each step up the consistency spectrum, with confidence intervals and a latency
-model that the measurements match.
-\item A statement and measurement, for causally consistent key-value stores, of the condition under which
-updates must wait for their dependencies---a violation of the triangle inequality---together with the
-finding that client mobility, rather than dependency tracking, dominates the cost of causal consistency.
+\item A measurement, in a causally consistent key-value store with an eventual-consistency control, of the
+triangle-inequality threshold for dependency waiting and causal anomalies, and of the visibility delay the
+waiting adds. The condition itself is known from causal message
+delivery~\cite{adelstein1995realtime,schwarz1994holygrail}; the measurement in a key-value store is the
+contribution, new as far as our search found.
+\item A trace-driven replay that reproduces the buffer's holds and the session waits of moving clients from
+the configured delays and a run's history, checked against the buffer's and the replicas' own counters on
+every run (\DpredTivMAE{} percentage points on the runs where holds occur), and that predicts the holds from
+histories recorded in eventual mode; and a closed-form ceiling, for three replicas, on the share of updates
+that can ever wait. The replay's release rule is Saturn's optimal visibility time~\cite{bravo2017saturn}, so
+this contribution is partly covered by earlier work; what is added is its evaluation on every recorded run.
+\item A measurement of how the cost of moving clients depends on the switching interval, over three orders of
+magnitude, with an approximate closed-form lower bound on throughput, qualifying the common statement that
+client movement dominates the cost of causal consistency. Earlier work measured the cost of moving at fixed
+shares of moving operations~\cite{bravo2017saturn,afonso2020gesto,jiang2023tunable}, so this contribution,
+too, is partly covered.
+\item Verified benchmarking: every performance number is paired with the guarantee observed in the same run,
+with the complete history of every run checked and the eventual mode as negative control; and a testbed,
+kept with its experiment specifications and frozen campaign data in the project repository, in which every
+number in this report is generated from the data.
 \item An audit of a realistic student prototype showing how consistency modes can be mislabelled, and how
 discriminating tests and history checking catch it.
 \end{enumerate}
 
 \section{Limitations}
 
-The store keeps data in memory, replicates every key on every replica and has at most five replicas. All
-experiments ran on one machine with emulated links that model delay and jitter but not loss or bandwidth
-limits. The causal protocol uses dependency vectors; protocols based on a global stable time behave
-differently. Section~\ref{sec:threats} discusses these threats in detail.
+The store keeps data in memory, replicates every key on every replica and has three replicas; the ceiling is
+stated for three replicas. All experiments ran on one laptop with emulated links that model fixed delays but
+not jitter, loss or bandwidth limits, and the last experiment (E3) ran during a period of reduced processor
+frequency. The causal protocol uses dependency vectors; protocols based on a global stable time behave
+differently. The condition and the replay assume that clients learn of each other's writes only through the
+store; dependencies created out of band, as studied by Lima et al.~\cite{lima2023efficient}, are neither
+tracked by the protocol nor covered by the condition. Section~\ref{sec:threats} discusses these threats in
+detail.
 
 \section{Future Work}
 
 \begin{itemize}[leftmargin=1.4em]
-\item \textbf{Real machines and cloud regions.} Repeat the key experiments on separate machines and on
-virtual machines in several cloud regions, including measured latency matrices that violate the triangle
-inequality.
-\item \textbf{Mitigating client mobility.} Evaluate techniques that reduce the waiting of moving clients,
-such as migration support in the style of Saturn~\cite{bravo2017saturn}.
-\item \textbf{Broader protocols.} Add a stable-time causal protocol and a leader-based strong protocol to
-compare different implementations of the same guarantee.
-\item \textbf{Durability and sharding.} Add a write-ahead log and partition keys across replica groups.
+\item \textbf{Real latency matrices.} Repeat the topology experiment with delay matrices measured between
+cloud regions, including the triangle-violating ones reported in the literature, and on separate machines.
+\item \textbf{Jitter.} Repeat the sweep near $k = 2$ with jittered links and extend the replay to sampled
+delays, where near-equal triangles are violated some of the time.
+\item \textbf{A cleaner switching experiment.} Run eventual and causal runs of the same configuration back to
+back, interleave the experiments, and analyse paired ratios, so that drift over time cancels.
+\item \textbf{Where the sticky cost goes.} Profile the causal read and write paths and remove what is not
+intrinsic (the replica-wide lock on reads, the own-origin dependency entry).
+\item \textbf{Workload sensitivity.} Vary the key space, skew and think time to show how the curve between
+the threshold and the ceiling moves while the threshold and the ceiling stay.
+\item \textbf{Using the prediction.} Use the ceiling and the replay to choose replica placement or routing
+(for example, relaying updates over the faster two-hop path) so that dependency waiting is avoided.
+\item \textbf{Mitigating client movement.} Evaluate techniques that shorten the wait of moving clients, such
+as migration support in the style of Saturn~\cite{bravo2017saturn}, against the bound of
+Section~\ref{sec:theory-switch}.
 \end{itemize}

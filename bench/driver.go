@@ -1,6 +1,7 @@
 // Package bench is a YCSB-style closed-loop load generator. Each of Threads
 // sessions issues one operation at a time with no think time (YCSB's default
-// model); sessions are spread round-robin over the replicas.
+// model); sessions start round-robin on the replicas and, with SwitchEvery,
+// move to another replica after every SwitchEvery operations.
 package bench
 
 import (
@@ -17,13 +18,15 @@ import (
 )
 
 type RunConfig struct {
-	Threads   int
-	Affinity  client.Affinity
-	Warmup    time.Duration // excluded from latency/throughput statistics
-	Duration  time.Duration // measured window after warm-up
-	OpTimeout time.Duration // per-request deadline
-	Seed      int64
-	History   bool // record every operation for consistency checking
+	Threads int
+	// SwitchEvery moves each session to a different replica after every
+	// SwitchEvery operations (0 = never: clients stay on their home replica).
+	SwitchEvery int
+	Warmup      time.Duration // excluded from latency/throughput statistics
+	Duration    time.Duration // measured window after warm-up
+	OpTimeout   time.Duration // per-request deadline
+	Seed        int64
+	History     bool // record every operation for consistency checking
 	// HistoryLimit caps recorded run-phase operations (0 = unlimited); the
 	// earliest operations are kept. Result.HistoryTruncated reports a cut.
 	HistoryLimit int
@@ -34,9 +37,6 @@ func (c *RunConfig) defaults() {
 	if c.Threads <= 0 {
 		c.Threads = 1
 	}
-	if c.Affinity == "" {
-		c.Affinity = client.Sticky
-	}
 	if c.OpTimeout <= 0 {
 		c.OpTimeout = 2 * time.Second
 	}
@@ -45,19 +45,11 @@ func (c *RunConfig) defaults() {
 	}
 }
 
-// TimelineBucket counts operations completed in one 100 ms slice of the run.
-type TimelineBucket struct {
-	OK     uint64 `json:"ok"`
-	Errors uint64 `json:"err"`
-}
-
-const timelineSlice = 100 * time.Millisecond
-
 type Result struct {
 	Workload    string                      `json:"workload"`
 	Mode        string                      `json:"mode"`
 	Threads     int                         `json:"threads"`
-	Affinity    string                      `json:"affinity"`
+	SwitchEvery int                         `json:"switch_every"`
 	Seed        int64                       `json:"seed"`
 	MeasuredSec float64                     `json:"measured_sec"`
 	Ops         uint64                      `json:"ops"` // successful operations completed in the measured window
@@ -67,11 +59,10 @@ type Result struct {
 	Throughput  float64                     `json:"throughput"` // successful ops/s in the measured window
 	Latency     map[string]metrics.Summary  `json:"latency"`    // nanoseconds, by op type and "all"
 	Hist        map[string]metrics.Snapshot `json:"hist"`
-	Timeline    []TimelineBucket            `json:"timeline"` // 100 ms slices from run start (warm-up included)
-	// TimelineByHome splits Timeline by the sessions' home replica (index =
-	// replica id - 1); with sticky affinity this separates partition sides.
-	TimelineByHome [][]TimelineBucket `json:"timeline_by_home"`
-	History        []history.Op       `json:"-"`
+	// Switches counts replica changes over the whole run phase (warm-up
+	// included, like the replicas' metrics).
+	Switches uint64       `json:"switches"`
+	History  []history.Op `json:"-"`
 	// HistoryTruncated is set when HistoryLimit stopped recording early.
 	HistoryTruncated bool `json:"history_truncated"`
 }
@@ -83,8 +74,11 @@ type recorder struct {
 
 func (r *recorder) now() int64 { return time.Since(r.t0).Nanoseconds() }
 
+// LoaderBase is the first client id of loader sessions.
+const LoaderBase = 1_000_000
+
 // Load inserts record_count keys with LoadThreads parallel sessions. Loader
-// sessions use client ids 1_000_000+i so their writes are distinguishable.
+// sessions use client ids LoaderBase+i so their writes are distinguishable.
 func Load(ctx context.Context, cl *client.Cluster, w Workload, cfg RunConfig, t0 time.Time) ([]history.Op, error) {
 	cfg.defaults()
 	var (
@@ -97,8 +91,8 @@ func Load(ctx context.Context, cl *client.Cluster, w Workload, cfg RunConfig, t0
 		wg.Add(1)
 		go func(i int) {
 			defer wg.Done()
-			id := int32(1_000_000 + i)
-			s := cl.NewSession(i%cl.N(), client.Sticky, cfg.Seed+int64(i))
+			id := int32(LoaderBase + i)
+			s := cl.NewSession(i%cl.N(), cfg.Seed+int64(i))
 			rec := &recorder{t0: t0}
 			var seq int64
 			for k := i; k < w.RecordCount; k += cfg.LoadThreads {
@@ -159,7 +153,7 @@ func Run(ctx context.Context, cl *client.Cluster, w Workload, cfg RunConfig, t0 
 		hist     [3]*metrics.Histogram
 		counts   [3]uint64
 		errs     [3]uint64
-		timeline []TimelineBucket
+		switches uint64
 		ops      []history.Op
 		last     time.Duration // completion time of the thread's last operation
 	}
@@ -189,7 +183,8 @@ func Run(ctx context.Context, cl *client.Cluster, w Workload, cfg RunConfig, t0 
 			defer wg.Done()
 			id := int32(i + 1)
 			rng := rand.New(rand.NewSource(cfg.Seed*1_000_003 + int64(i)))
-			sess := cl.NewSession(i%cl.N(), cfg.Affinity, cfg.Seed*7919+int64(i))
+			sess := cl.NewSession(i%cl.N(), cfg.Seed*7919+int64(i))
+			sinceMove := 0
 			rec := &recorder{t0: t0}
 			var seq int64
 
@@ -231,6 +226,12 @@ func Run(ctx context.Context, cl *client.Cluster, w Workload, cfg RunConfig, t0 
 				if w.OperationCount > 0 && issued.Add(1) > int64(w.OperationCount) {
 					break
 				}
+				if cfg.SwitchEvery > 0 && sinceMove == cfg.SwitchEvery {
+					sess.Move()
+					sinceMove = 0
+					ts.switches++
+				}
+				sinceMove++
 				op := w.pickOp(rng)
 				key := w.KeyFor(chooser.Next(rng))
 				began := time.Since(t0)
@@ -245,16 +246,6 @@ func Run(ctx context.Context, cl *client.Cluster, w Workload, cfg RunConfig, t0 
 				}
 				done := time.Since(t0)
 				ts.last = done
-				if slot := int((done - start) / timelineSlice); slot >= 0 {
-					for len(ts.timeline) <= slot {
-						ts.timeline = append(ts.timeline, TimelineBucket{})
-					}
-					if ok {
-						ts.timeline[slot].OK++
-					} else {
-						ts.timeline[slot].Errors++
-					}
-				}
 				if done >= warmEnd && done < end {
 					if ok {
 						ts.counts[op]++
@@ -270,13 +261,12 @@ func Run(ctx context.Context, cl *client.Cluster, w Workload, cfg RunConfig, t0 
 	wg.Wait()
 
 	res := Result{
-		Workload: w.Name, Mode: cl.Mode, Threads: cfg.Threads, Affinity: string(cfg.Affinity), Seed: cfg.Seed,
+		Workload: w.Name, Mode: cl.Mode, Threads: cfg.Threads, SwitchEvery: cfg.SwitchEvery, Seed: cfg.Seed,
 		MeasuredSec: cfg.Duration.Seconds(),
 		Counts:      map[string]uint64{}, ErrorCounts: map[string]uint64{},
 		Latency: map[string]metrics.Summary{}, Hist: map[string]metrics.Snapshot{},
 	}
 	var last time.Duration
-	res.TimelineByHome = make([][]TimelineBucket, cl.N())
 	var all metrics.Snapshot
 	for k := OpRead; k <= OpRMW; k++ {
 		var merged metrics.Snapshot
@@ -295,23 +285,9 @@ func Run(ctx context.Context, cl *client.Cluster, w Workload, cfg RunConfig, t0 
 	}
 	res.Latency["all"] = all.Summary()
 	res.Hist["all"] = all
-	for i, ts := range stats {
-		home := &res.TimelineByHome[i%cl.N()]
-		for len(*home) < len(ts.timeline) {
-			*home = append(*home, TimelineBucket{})
-		}
-		for j, b := range ts.timeline {
-			(*home)[j].OK += b.OK
-			(*home)[j].Errors += b.Errors
-		}
+	for _, ts := range stats {
 		last = max(last, ts.last)
-		for len(res.Timeline) < len(ts.timeline) {
-			res.Timeline = append(res.Timeline, TimelineBucket{})
-		}
-		for i, b := range ts.timeline {
-			res.Timeline[i].OK += b.OK
-			res.Timeline[i].Errors += b.Errors
-		}
+		res.Switches += ts.switches
 		res.History = append(res.History, ts.ops...)
 	}
 	res.HistoryTruncated = truncated.Load()

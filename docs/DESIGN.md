@@ -4,7 +4,11 @@ This document specifies the system precisely enough to write the report's theory
 methodology chapters from it. Code references are given per section. Diagram source:
 `docs/architecture.mmd` (render at https://mermaid.live or with `mmdc`).
 
-## 1. Shared substrate (identical in every mode)
+The store has two modes, eventual and causal. (The mid-term prototype also had a strong
+ABD mode; it was removed when the study was narrowed to causal consistency — see
+`docs/RESEARCH_PLAN.md`. The last version with it is git tag `pre-refocus`.)
+
+## 1. Shared substrate (identical in both modes)
 
 | Component | Behaviour | Code |
 |---|---|---|
@@ -12,7 +16,7 @@ methodology chapters from it. Code references are given per section. Diagram sou
 | HLC rules | send: `l' = max(l, pt)`; `c = c+1` if `l' = l` else 0. receive(m): `l' = max(l, l_m, pt)`; `c = max(c, c_m)+1` if `l' = l = l_m`; `c+1` if `l' = l`; `c_m+1` if `l' = l_m`; else 0 (Kulkarni et al. 2014). | `hlc.Send`, `hlc.Receive` |
 | Store | 64-shard in-memory map; **every** write (local or remote) goes through `Apply`, which keeps the larger version (last-writer-wins). Deletes are tombstones. | `internal/store` |
 | Transport | gRPC; one connection per ordered replica pair; client connections undelayed. HTTP/2 flow-control windows are WAN-sized (4 MB per stream, 16 MB per connection) — the 64 KB default is below the bandwidth–delay product of a 100 ms link and added up to 70 ms of queueing in the pilot. | `internal/server` (`PeerWindow`) |
-| Network emulation | Each inter-replica connection is wrapped by a link that delays every byte chunk in **both** directions by the one-way delay ± uniform jitter, delivering in order (like TCP). Blocking a link emulates a partition (bytes queue, then flow after the heal). Measured overhead: +0.2 ms per hop from timer wake-up. | `internal/netem` |
+| Network emulation | Each inter-replica connection is wrapped by a link that delays every byte chunk in **both** directions by the one-way delay (± optional uniform jitter, 0 in all experiments), delivering in order (like TCP). Measured overhead: +0.2 ms per hop from timer wake-up. | `internal/netem` |
 | Client API | `Put`, `Get`, `Delete` with an optional dependency list (used only in causal mode). | `proto/kv/kv.proto`, `internal/client` |
 
 ## 2. Eventual mode
@@ -68,66 +72,48 @@ Metadata: ≤ N timestamps per update (16 bytes each on the wire before compress
 Costs measured: dependency entries per update, buffered fraction, buffer wait, buffer depth,
 session wait (`internal/buffer`, `replication.Causal`).
 
-## 4. Strong mode — multi-writer ABD
+## 4. When causal updates wait, and what moving clients cost
 
-```mermaid
-sequenceDiagram
-  participant C as Client
-  participant R1 as Replica 1 (coordinator)
-  participant R2 as Replica 2
-  participant R3 as Replica 3
-  C->>R1: Put(k, v)
-  par query phase
-    R1->>R2: QuorumRead(k)
-    R1->>R3: QuorumRead(k)
-  end
-  R2-->>R1: (v2, ts2)
-  Note over R1: majority = self + first reply; ts = HLC.send() after observe(max ts)
-  par store phase
-    R1->>R2: QuorumWrite(k, v, ts)
-    R1->>R3: QuorumWrite(k, v, ts)
-  end
-  R2-->>R1: ack
-  R1-->>C: ok(ts)
-  Note over R3: late reply still applied (background)
-```
+- **Triangle condition.** A delivery of update `y` (origin `j`) at replica `m` overtakes a
+  dependency `x` (origin `i`) iff `t_x + d(i,m) > t_y + d(j,m)`. Since `t_y ≥ t_x + d(i,j)`,
+  this needs `d(i,m) > d(i,j) + d(j,m)`: with sticky clients, no waiting and no eventual-mode
+  causal anomaly on any topology that satisfies the triangle inequality.
+- **Ceiling.** Share of deliveries on (origin, destination) pairs that violate it through a
+  third replica — 2 of 6 pairs (≈ 1/3) for the E2 topology with k > 2.
+- **Replay** (`internal/predict`). Rebuild each session's causal context from the history;
+  replay all writes in version order with the configured delays: release at `m` =
+  max(arrival, release of the previous update of the same origin, releases of all
+  dependencies at `m`). Held iff release > arrival. A second pass gives each request's wait
+  for its client's context. No measured delivery time, no fitted parameter. Run after every
+  run; results in `summary.json` (`predict`) and `runs.csv` (`predicted_*`).
+- **Moving clients.** Switching from `a` to `b` waits ≤ `d(a,b)` under the triangle
+  inequality, so `X(n) ≈ C / (L0 + d̄/n)` for clients switching every `n` operations
+  (approximate lower bound; ignores load imbalance from random moves).
 
-- **Write**: query a majority for the highest version, choose a strictly larger HLC
-  version (node id breaks ties, as the writer id does in ABD tags), store at a majority.
-  2 round trips.
-- **Read**: query a majority; if every reply carries the same version, return it (1 round
-  trip); otherwise write the newest value back to a majority first (2 round trips).
-- The coordinator counts itself as one quorum member and returns at the first majority;
-  calls to slower replicas continue in the background so minorities also converge.
-- Guarantee: **linearizability** per key (Attiya, Bar-Noy & Dolev 1995; multi-writer form
-  of Lynch & Shvartsman). Availability needs a majority: an isolated replica cannot serve.
-
-Analytical latency with one-way delay *d* to the nearest majority peer: read ≈ 2d (4d with
-write-back), write ≈ 4d; eventual and causal ≈ 0 network latency (local).
-
-## 5. Verification (every run)
+## 5. Verification (every run, complete history)
 
 Each benchmark session records every operation (invoke/return time, key, unique value id,
-version, replica). Values are unique, so every read identifies the write it observed.
-`internal/verify` then computes:
+version, replica). Values are unique, so every read identifies the write it observed. No
+operation is dropped (`-history-limit` defaults to 0 = unlimited). `internal/verify` computes:
 
 | Check | Definition | Must hold for |
 |---|---|---|
-| Linearizability | Porcupine search for a legal total order per key (register model); timeouts reported as *unknown* | strong |
-| Causal (CC) | Bouajjani et al. bad patterns over `co = (so ∪ wr)+`: CyclicCO, ThinAirRead, WriteCOInitRead, WriteCORead | causal, strong |
-| Causal+ under LWW | no read returns a version older than a same-key write in its causal past | causal, strong |
-| Session | read-your-writes, monotonic reads | causal, strong |
-| Staleness | a read is stale if a newer version had *completed* before it started; k = versions missed, t = how long the newer one had been complete (PBS) | 0 for strong |
+| Causal (CC) | Bouajjani et al. bad patterns over `co = (so ∪ wr)+`: CyclicCO, ThinAirRead, WriteCOInitRead, WriteCORead | causal |
+| Causal+ under LWW | no read returns a version older than a same-key write in its causal past | causal |
+| Session | read-your-writes, monotonic reads | causal |
+| Staleness | a read is stale if a newer version had *completed* before it started; k = versions missed, t = how long the newer one had been complete (PBS) | neither (reported) |
 
 The checkers are validated on hand-built anomalous histories (`verify_test.go`) and by
-negative controls: eventual-mode runs under asymmetric links must show causal violations,
-causal-mode runs must show stale reads (`e2e_test.go`).
+negative controls: eventual-mode runs on triangle-violating links must show causal
+violations, causal-mode runs must show stale reads (`e2e_test.go`). The analysis flags any
+campaign with a capped history or a failed run.
 
 ## 6. Measurement
 
 - Driver: closed-loop sessions (YCSB thread model, zero think time), round-robin home
-  replicas, sticky or random affinity; warm-up excluded; per-operation-type HDR-style
-  histograms (≤ 0.8 % error); 100 ms throughput timelines, also split by home replica.
+  replicas; with `switch_every: n` each session moves to a random *other* replica after
+  every n operations (0 = sticky), keeping its causal context; warm-up excluded;
+  per-operation-type HDR-style histograms (≤ 0.8 % error).
 - Keys: YCSB scrambled-zipfian (θ = 0.99 uses YCSB's ζ(10¹⁰) constant) or uniform.
 - Replicas: one process each, pinned to one physical core (2 SMT threads, `GOMAXPROCS=2`);
   the load generator is pinned to the remaining cores.

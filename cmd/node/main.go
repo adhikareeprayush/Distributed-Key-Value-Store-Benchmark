@@ -5,8 +5,7 @@
 //	     --admin=localhost:60051 --delay=5ms --jitter=1ms
 //
 // --delay/--jitter emulate the one-way latency of every link to a peer;
-// --link-delay overrides it per peer (e.g. 2=10ms,3=40ms). --netem forces
-// emulated links with zero delay so the runner can inject partitions.
+// --link-delay overrides it per peer (e.g. 2=10ms,3=40ms).
 package main
 
 import (
@@ -23,7 +22,6 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/adhikareeprayush/kv-store/internal/hlc"
 	"github.com/adhikareeprayush/kv-store/internal/netem"
 	"github.com/adhikareeprayush/kv-store/internal/replication"
 	"github.com/adhikareeprayush/kv-store/internal/server"
@@ -32,15 +30,13 @@ import (
 
 func main() {
 	id := flag.Uint("id", 1, "Replica id (1-based); must appear in --cluster")
-	mode := flag.String("mode", "eventual", "Consistency mode: eventual | causal | strong")
+	mode := flag.String("mode", "eventual", "Consistency mode: eventual | causal")
 	clusterSpec := flag.String("cluster", "1=localhost:50051,2=localhost:50052,3=localhost:50053", "Comma-separated id=host:port for every replica")
 	listen := flag.String("listen", "", "gRPC listen address (default: :<port of own --cluster entry>)")
-	admin := flag.String("admin", "", "Admin HTTP address for metrics, state, partitions and pprof (e.g. localhost:60051)")
+	admin := flag.String("admin", "", "Admin HTTP address for metrics, state and pprof (e.g. localhost:60051)")
 	delay := flag.Duration("delay", 0, "Emulated one-way latency on every link to a peer")
 	jitter := flag.Duration("jitter", 0, "Emulated uniform jitter (±) on every link")
 	linkDelays := flag.String("link-delay", "", "Per-peer one-way latency overrides, e.g. 2=10ms,3=40ms")
-	forceNetem := flag.Bool("netem", false, "Use emulated links even with zero delay (enables partitions)")
-	skew := flag.Duration("clock-skew", 0, "Offset added to this replica's physical clock (clock-skew experiments)")
 	seed := flag.Int64("seed", 1, "Seed for link jitter")
 	flag.Parse()
 
@@ -72,18 +68,12 @@ func main() {
 		if v, ok := perPeer[pid]; ok {
 			d = v
 		}
-		if *forceNetem || d > 0 || *jitter > 0 {
+		if d > 0 || *jitter > 0 {
 			links[pid] = netem.NewLink(d, *jitter, *seed*1000+int64(self)*31+int64(pid))
 		}
 	}
 
-	var clk *hlc.Clock
-	if *skew != 0 {
-		off := skew.Nanoseconds()
-		clk = hlc.NewWithSource(self, func() int64 { return time.Now().UnixNano() + off })
-	}
-
-	node, err := server.New(server.Config{ID: self, Mode: *mode, Peers: peers, Links: links, Clock: clk})
+	node, err := server.New(server.Config{ID: self, Mode: *mode, Peers: peers, Links: links})
 	if err != nil {
 		log.Fatalf("start node: %v", err)
 	}

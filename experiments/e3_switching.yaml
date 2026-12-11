@@ -1,0 +1,21 @@
+name: e3_switching
+description: >
+  How the cost of moving clients depends on how often they move. Every client
+  switches to a different replica after every n operations (n = 0: never). A
+  causal replica must make an arriving client wait until it has applied the
+  client's causal past, which takes about one link delay; with closed-loop
+  clients the expected throughput is C / (L0 + W/n), where L0 is the
+  sticky-client latency and W the mean wait per switch. Eventual mode never
+  waits but breaks read-your-writes and monotonic reads instead. Topologies
+  satisfy the triangle inequality, so sticky clients never wait.
+repetitions: 5
+defaults:
+  threads: 32
+  warmup: 3s
+  duration: 15s
+  delay: 10ms
+  workload: bench/workloads/workload_a.yaml
+factors:
+  mode: [eventual, causal]
+  topology: [uniform, geo3]
+  switch_every: [0, 1, 4, 16, 64, 256, 1024]

@@ -9,7 +9,7 @@ import (
 )
 
 // Workload is a YCSB CoreWorkload-style operation mix. Run-time parameters
-// (threads, duration, affinity, ...) live in RunConfig so that one workload
+// (threads, duration, switching, ...) live in RunConfig so that one workload
 // file can be reused across an experiment's factor levels.
 type Workload struct {
 	Name                string  `yaml:"name"`
